@@ -1,0 +1,57 @@
+# sift RAG server configuration
+server:
+  port: 8081
+  mode: release            # debug | release
+  read_timeout: 120s
+  write_timeout: 300s
+  idle_timeout: 300s
+
+api:
+  # Bearer token required on /api/v1/* routes. Empty string disables auth.
+  token: "sk-1234567890"
+
+
+
+pipeline:
+  queue_size: 1000
+  num_workers: 4
+
+embedding:
+  batch_size: 10
+  dimension: 256           # default dimension when model capabilities are unset
+
+store:
+  driver: sqlite           # sqlite | mysql
+  sqlite:                  # driver: sqlite
+    file: data/sift.db     # sqlite file path
+  # mysql:                 # driver: mysql
+  #   dsn: sift:sift@tcp(127.0.0.1:3306)/sift?charset=utf8mb4&parseTime=True&loc=Local
+
+object:
+  driver: local            # local | s3 (S3-compatible: MinIO, AWS S3, ...)
+  local:                   # driver: local
+    dir: data/objects      # store root directory
+  # s3:                    # driver: s3
+  #   endpoint: localhost:9000
+  #   bucket: sift
+  #   access_key: minioadmin
+  #   secret_key: minioadmin
+  #   use_ssl: false
+  #   region: us-east-1
+  #   path_style: true     # required for most MinIO setups
+
+vector:
+  driver: qdrant           # vector backend (only qdrant implemented today)
+  qdrant:                  # driver: qdrant
+    endpoint: 127.0.0.1:6334 # gRPC address (6333 is the HTTP port)
+    # api_key: ""
+    collection: sift_chunks  # created with cosine distance if missing
+  max_top_k: 50
+  search_multiplier: 4     # fetch topK*multiplier candidates before post-filtering
+
+llm:
+  timeout: 120s
+  max_retries: 2
+
+log:
+  level: info              # debug | info | warn | error

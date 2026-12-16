@@ -1,0 +1,21 @@
+# binaries
+/bin/
+/sift
+
+# local runtime data (sqlite db, uploaded objects, vectors)
+/data/
+
+# editor / OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# test & coverage artifacts
+*.test
+*.out
+coverage.html
+
+# env files with credentials
+.env
+*.local.yaml

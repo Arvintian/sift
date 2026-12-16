@@ -1,0 +1,348 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"testing"
+	"time"
+
+	"sift/internal/llm"
+	"sift/internal/model"
+	"sift/internal/object"
+	"sift/internal/pipeline"
+	"sift/internal/store"
+	"sift/internal/vector"
+)
+
+// fakeVectors is an in-memory VectorStore for tests.
+type fakeVectors struct {
+	points map[string]vector.Point // key: datasetID + "/" + id
+}
+
+func newFakeVectors() *fakeVectors { return &fakeVectors{points: map[string]vector.Point{}} }
+
+func (f *fakeVectors) Upsert(_ context.Context, pts []vector.Point) error {
+	for _, p := range pts {
+		f.points[p.DatasetID+"/"+p.ID] = p
+	}
+	return nil
+}
+
+func (f *fakeVectors) DeleteByDocument(_ context.Context, datasetID, documentID string) error {
+	for k, p := range f.points {
+		if p.DatasetID == datasetID && p.DocumentID == documentID {
+			delete(f.points, k)
+		}
+	}
+	return nil
+}
+
+func (f *fakeVectors) DeleteByDataset(_ context.Context, datasetID string) error {
+	for k, p := range f.points {
+		if p.DatasetID == datasetID {
+			delete(f.points, k)
+		}
+	}
+	return nil
+}
+
+func (f *fakeVectors) Search(_ context.Context, datasetID string, _ []float32, topK int) ([]vector.Hit, error) {
+	var out []vector.Hit
+	for _, p := range f.points {
+		if p.DatasetID == datasetID {
+			out = append(out, vector.Hit{ChunkID: p.ChunkID, Score: 1})
+		}
+	}
+	if topK > 0 && len(out) > topK {
+		out = out[:topK]
+	}
+	return out, nil
+}
+
+func (f *fakeVectors) Close() error { return nil }
+
+var _ vector.VectorStore = (*fakeVectors)(nil)
+
+func newDeps(t *testing.T) Deps {
+	t.Helper()
+	st, err := store.NewGormStore(store.GormOptions{DSN: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	objs, err := object.NewLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// pipeline is constructed but never started: Submit only enqueues.
+	pipe := pipeline.New(st, objs, newFakeVectors(), llm.NewFactory(st),
+		pipeline.Options{NumWorkers: 1}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	return Deps{
+		Store:            st,
+		Vectors:          newFakeVectors(),
+		Objects:          objs,
+		LLM:              llm.NewFactory(st),
+		Pipeline:         pipe,
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxTopK:          50,
+		SearchMultiplier: 4,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// models
+// ---------------------------------------------------------------------------
+
+func TestModelServiceCreateValidation(t *testing.T) {
+	svc := New(newDeps(t))
+	ctx := context.Background()
+
+	if _, err := svc.Models.Create(ctx, &CreateRequest{Name: "", ModelType: "chat", ModelName: "x"}); err == nil {
+		t.Error("missing name should fail")
+	}
+	if _, err := svc.Models.Create(ctx, &CreateRequest{Name: "n", ModelType: "bogus", ModelName: "x"}); err == nil {
+		t.Error("invalid model_type should fail")
+	}
+	m, err := svc.Models.Create(ctx, &CreateRequest{
+		Name: "gpt", ModelType: model.ModelTypeChat, Provider: "openai", ModelName: "gpt-4o",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ID == "" || !m.IsActive || m.Status != "active" {
+		t.Errorf("created model: %+v", m)
+	}
+}
+
+func TestModelServiceUpsertCreatesThenUpdates(t *testing.T) {
+	svc := New(newDeps(t))
+	ctx := context.Background()
+
+	res, err := svc.Models.Upsert(ctx, &UpsertRequest{
+		ModelType: model.ModelTypeEmbedding, Provider: "openai", ModelName: "emb",
+		Config: model.AIModelConfig{APIBase: "https://x"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "created" {
+		t.Errorf("action = %s", res.Action)
+	}
+
+	res, err = svc.Models.Upsert(ctx, &UpsertRequest{
+		ModelType: model.ModelTypeEmbedding, Provider: "openai", ModelName: "emb",
+		Config: model.AIModelConfig{APIBase: "https://x"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Action != "updated" || res.Model.ID != res.Model.ID {
+		t.Errorf("second upsert: %+v", res)
+	}
+}
+
+func TestModelServiceGetNotFound(t *testing.T) {
+	svc := New(newDeps(t))
+	_, err := svc.Models.Get(context.Background(), "missing")
+	appErr, ok := model.AsAppError(err)
+	if !ok || appErr.Code != 404 {
+		t.Errorf("err = %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// datasets
+// ---------------------------------------------------------------------------
+
+func TestDatasetServiceCreateDefaults(t *testing.T) {
+	svc := New(newDeps(t))
+	d, err := svc.Datasets.Create(context.Background(), &CreateDatasetRequest{Name: "ds"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// unset overlap stays 0 (no overlap); only invalid values get defaults
+	if d.Config.ChunkSize != 512 || d.Config.ChunkOverlap != 0 {
+		t.Errorf("config defaults: %+v", d.Config)
+	}
+	if _, err := svc.Datasets.Create(context.Background(), &CreateDatasetRequest{}); err == nil {
+		t.Error("missing name should fail")
+	}
+}
+
+func TestDatasetServiceDeleteCascades(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, err := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := &model.Document{ID: "doc_1", DatasetID: d.ID, Status: model.DocStatusPending,
+		CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if err := deps.Store.SaveDocument(ctx, doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := deps.Store.SaveChunks(ctx, []model.Chunk{
+		{ID: "c1", DocumentID: "doc_1", DatasetID: d.ID, Content: "x"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.Datasets.Delete(ctx, d.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deps.Store.GetDocument(ctx, "doc_1"); !errors.Is(err, model.ErrNotFound) {
+		t.Error("document not cascaded")
+	}
+}
+
+func TestDatasetStats(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	deps.Store.SaveDocument(ctx, &model.Document{ID: "d1", DatasetID: d.ID,
+		Status: model.DocStatusCompleted, FileSize: 42, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+
+	stats, err := svc.Datasets.Stats(ctx, d.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.TotalDocuments != 1 || stats.CompletedDocs != 1 || stats.TotalFileSize != 42 {
+		t.Errorf("stats: %+v", stats)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// documents
+// ---------------------------------------------------------------------------
+
+func TestDocumentUploadValidation(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+
+	if _, err := svc.Documents.Upload(ctx, &UploadRequest{DatasetID: d.ID}); err == nil {
+		t.Error("missing filename should fail")
+	}
+	if _, err := svc.Documents.Upload(ctx, &UploadRequest{DatasetID: d.ID, FileName: "a.txt"}); err == nil {
+		t.Error("empty content should fail")
+	}
+	if _, err := svc.Documents.Upload(ctx, &UploadRequest{DatasetID: "missing", FileName: "a.txt", Content: []byte("x")}); err == nil {
+		t.Error("missing dataset should fail")
+	}
+}
+
+func TestDocumentUploadAndReplace(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+
+	resp, err := svc.Documents.Upload(ctx, &UploadRequest{
+		DatasetID: d.ID, FileName: "notes.txt", Content: []byte("v1 content"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Status != model.DocStatusPending || resp.Size != int64(len("v1 content")) {
+		t.Errorf("upload resp: %+v", resp)
+	}
+	docID := resp.DocumentID
+
+	// the raw file must be reachable through the object store
+	doc, err := deps.Store.GetDocument(ctx, docID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := deps.Objects.Get(doc.FilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "v1 content" {
+		t.Errorf("object content: %q", raw)
+	}
+
+	// replacing the document keeps the ID and updates content
+	resp2, err := svc.Documents.Upload(ctx, &UploadRequest{
+		DatasetID: d.ID, DocumentID: docID, FileName: "notes.txt", Content: []byte("v2 content"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp2.DocumentID != docID {
+		t.Errorf("replace changed document id: %s -> %s", docID, resp2.DocumentID)
+	}
+	doc, _ = deps.Store.GetDocument(ctx, docID)
+	if doc.FileSize != int64(len("v2 content")) {
+		t.Errorf("size after replace: %d", doc.FileSize)
+	}
+	raw, _ = deps.Objects.Get(doc.FilePath)
+	if string(raw) != "v2 content" {
+		t.Errorf("object after replace: %q", raw)
+	}
+}
+
+func TestDocumentDeleteRemovesObjectAndChunks(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	resp, err := svc.Documents.Upload(ctx, &UploadRequest{
+		DatasetID: d.ID, FileName: "a.txt", Content: []byte("bye"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, _ := deps.Store.GetDocument(ctx, resp.DocumentID)
+	deps.Store.SaveChunks(ctx, []model.Chunk{
+		{ID: "c1", DocumentID: doc.ID, DatasetID: d.ID, Content: "x"},
+	})
+
+	if err := svc.Documents.Delete(ctx, d.ID, doc.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := deps.Store.GetDocument(ctx, doc.ID); !errors.Is(err, model.ErrNotFound) {
+		t.Error("document still present")
+	}
+	chunks, _ := deps.Store.ListChunks(ctx, []string{"c1"})
+	if len(chunks) != 0 {
+		t.Error("chunks not deleted")
+	}
+	if _, err := deps.Objects.Get(doc.FilePath); err == nil {
+		t.Error("object file not deleted")
+	}
+}
+
+func TestDocumentListFiltering(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	for i := 0; i < 3; i++ {
+		if _, err := svc.Documents.Upload(ctx, &UploadRequest{
+			DatasetID: d.ID, FileName: "f.txt", Content: []byte("x"), KeywordsOnly: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := svc.Documents.List(ctx, &ListQuery{DatasetID: d.ID, Page: 1, PageSize: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Total != 3 || len(res.Documents) != 2 {
+		t.Errorf("list: total=%d len=%d", res.Total, len(res.Documents))
+	}
+}
