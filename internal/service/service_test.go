@@ -48,7 +48,18 @@ func (f *fakeVectors) DeleteByDataset(_ context.Context, datasetID string) error
 	return nil
 }
 
-func (f *fakeVectors) Search(_ context.Context, datasetID string, _ []float32, topK int) ([]vector.Hit, error) {
+func (f *fakeVectors) UpdatePayload(_ context.Context, datasetID, documentID string, tags []string, metadata map[string]string) error {
+	for k, p := range f.points {
+		if p.DatasetID == datasetID && p.DocumentID == documentID {
+			p.Tags = tags
+			p.Metadata = metadata
+			f.points[k] = p
+		}
+	}
+	return nil
+}
+
+func (f *fakeVectors) Search(_ context.Context, datasetID string, _ []float32, topK int, _ vector.SearchOptions) ([]vector.Hit, error) {
 	var out []vector.Hit
 	for _, p := range f.points {
 		if p.DatasetID == datasetID {
@@ -324,6 +335,206 @@ func TestDocumentDeleteRemovesObjectAndChunks(t *testing.T) {
 	}
 }
 
+func TestDocumentUpdateSyncsVectorPayload(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	resp, err := svc.Documents.Upload(ctx, &UploadRequest{
+		DatasetID: d.ID, FileName: "a.txt", Content: []byte("x"),
+		Tags: []string{"old"}, Metadata: map[string]any{"source": "db"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// simulate an ingested vector with the original denormalized fields
+	if err := deps.Vectors.Upsert(ctx, []vector.Point{{
+		ID: "chk1", DatasetID: d.ID, DocumentID: resp.DocumentID, ChunkID: "chk1",
+		Tags: []string{"old"}, Metadata: map[string]string{"source": "db"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.Documents.Update(ctx, d.ID, resp.DocumentID, &UpdateDocRequest{
+		Tags: []string{"new"}, Metadata: map[string]any{"source": "web"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, ok := deps.Vectors.(*fakeVectors).points[d.ID+"/chk1"]
+	if !ok {
+		t.Fatal("vector point missing")
+	}
+	if len(p.Tags) != 1 || p.Tags[0] != "new" {
+		t.Errorf("payload tags not synced: %v", p.Tags)
+	}
+	if p.Metadata["source"] != "web" {
+		t.Errorf("payload metadata not synced: %v", p.Metadata)
+	}
+
+	// removing a field must also remove it from the payload
+	if _, err := svc.Documents.Update(ctx, d.ID, resp.DocumentID, &UpdateDocRequest{
+		Tags: []string{}, Metadata: map[string]any{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p = deps.Vectors.(*fakeVectors).points[d.ID+"/chk1"]
+	if len(p.Tags) != 0 || len(p.Metadata) != 0 {
+		t.Errorf("removed fields not cleared: tags=%v meta=%v", p.Tags, p.Metadata)
+	}
+}
+
+func TestDocumentUpdateRejectedWhileProcessing(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	resp, err := svc.Documents.Upload(ctx, &UploadRequest{
+		DatasetID: d.ID, FileName: "a.txt", Content: []byte("x"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// simulate an in-flight ingest
+	if err := deps.Store.UpdateDocument(ctx, resp.DocumentID, func(dd *model.Document) {
+		dd.Status = model.DocStatusProcessing
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.Documents.Update(ctx, d.ID, resp.DocumentID, &UpdateDocRequest{Tags: []string{"x"}})
+	appErr, ok := model.AsAppError(err)
+	if !ok || appErr.Code != 409 {
+		t.Errorf("expected 409 conflict, got: %v", err)
+	}
+
+	// once the job finishes, the update goes through
+	if err := deps.Store.UpdateDocument(ctx, resp.DocumentID, func(dd *model.Document) {
+		dd.Status = model.DocStatusCompleted
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Documents.Update(ctx, d.ID, resp.DocumentID, &UpdateDocRequest{Tags: []string{"x"}}); err != nil {
+		t.Errorf("update after completion: %v", err)
+	}
+}
+
+func TestDocumentReplaceRejectedWhileProcessing(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	resp, err := svc.Documents.Upload(ctx, &UploadRequest{
+		DatasetID: d.ID, FileName: "a.txt", Content: []byte("v1"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := deps.Store.UpdateDocument(ctx, resp.DocumentID, func(dd *model.Document) {
+		dd.Status = model.DocStatusProcessing
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.Documents.Upload(ctx, &UploadRequest{
+		DatasetID: d.ID, DocumentID: resp.DocumentID, FileName: "a.txt", Content: []byte("v2"),
+	})
+	appErr, ok := model.AsAppError(err)
+	if !ok || appErr.Code != 409 {
+		t.Errorf("expected 409 conflict, got: %v", err)
+	}
+
+	if err := deps.Store.UpdateDocument(ctx, resp.DocumentID, func(dd *model.Document) {
+		dd.Status = model.DocStatusCompleted
+	}); err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := svc.Documents.Upload(ctx, &UploadRequest{
+		DatasetID: d.ID, DocumentID: resp.DocumentID, FileName: "a.txt", Content: []byte("v2"),
+	})
+	if err != nil {
+		t.Fatalf("replace after completion: %v", err)
+	}
+	if replaced.DocumentID != resp.DocumentID {
+		t.Errorf("replace changed id: %s", replaced.DocumentID)
+	}
+}
+
+func TestDocumentReindexRejectedWhileProcessing(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	resp, err := svc.Documents.Upload(ctx, &UploadRequest{
+		DatasetID: d.ID, FileName: "a.txt", Content: []byte("x"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := deps.Store.UpdateDocument(ctx, resp.DocumentID, func(dd *model.Document) {
+		dd.Status = model.DocStatusProcessing
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.Documents.Reindex(ctx, d.ID, resp.DocumentID)
+	appErr, ok := model.AsAppError(err)
+	if !ok || appErr.Code != 409 {
+		t.Errorf("expected 409 conflict, got: %v", err)
+	}
+
+	if err := deps.Store.UpdateDocument(ctx, resp.DocumentID, func(dd *model.Document) {
+		dd.Status = model.DocStatusCompleted
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Documents.Reindex(ctx, d.ID, resp.DocumentID); err != nil {
+		t.Errorf("reindex after completion: %v", err)
+	}
+}
+
+func TestDocumentDeleteRejectedWhileProcessing(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	resp, err := svc.Documents.Upload(ctx, &UploadRequest{
+		DatasetID: d.ID, FileName: "a.txt", Content: []byte("x"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := deps.Store.UpdateDocument(ctx, resp.DocumentID, func(dd *model.Document) {
+		dd.Status = model.DocStatusProcessing
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = svc.Documents.Delete(ctx, d.ID, resp.DocumentID)
+	appErr, ok := model.AsAppError(err)
+	if !ok || appErr.Code != 409 {
+		t.Errorf("expected 409 conflict, got: %v", err)
+	}
+
+	// no partial state must have been created
+	if _, err := deps.Store.GetDocument(ctx, resp.DocumentID); err != nil {
+		t.Errorf("document missing after rejected delete: %v", err)
+	}
+
+	if err := deps.Store.UpdateDocument(ctx, resp.DocumentID, func(dd *model.Document) {
+		dd.Status = model.DocStatusCompleted
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Documents.Delete(ctx, d.ID, resp.DocumentID); err != nil {
+		t.Errorf("delete after completion: %v", err)
+	}
+}
+
 func TestDocumentListFiltering(t *testing.T) {
 	deps := newDeps(t)
 	svc := New(deps)
@@ -332,7 +543,7 @@ func TestDocumentListFiltering(t *testing.T) {
 	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
 	for i := 0; i < 3; i++ {
 		if _, err := svc.Documents.Upload(ctx, &UploadRequest{
-			DatasetID: d.ID, FileName: "f.txt", Content: []byte("x"), KeywordsOnly: true,
+			DatasetID: d.ID, FileName: "f.txt", Content: []byte("x"),
 		}); err != nil {
 			t.Fatal(err)
 		}

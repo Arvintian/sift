@@ -39,13 +39,11 @@ func (h *handlers) uploadDocument(c *gin.Context) {
 
 	form := c.Request.PostForm
 	req := &service.UploadRequest{
-		DatasetID:       datasetID,
-		DocumentID:      form.Get("document_id"),
-		FileName:        header.Filename,
-		Content:         content,
-		Title:           form.Get("title"),
-		ExtractKeywords: form.Get("extract_keywords") == "true",
-		KeywordsOnly:    form.Get("keywords_only_mode") == "true",
+		DatasetID:  datasetID,
+		DocumentID: form.Get("document_id"),
+		FileName:   header.Filename,
+		Content:    content,
+		Title:      form.Get("title"),
 	}
 	if v := form.Get("tags"); v != "" {
 		if err := json.Unmarshal([]byte(v), &req.Tags); err != nil {

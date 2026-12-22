@@ -96,11 +96,3 @@ func TestEstimateTokens(t *testing.T) {
 		t.Errorf("CJK runes: %d", n)
 	}
 }
-
-func TestExtractKeywords(t *testing.T) {
-	text := "golang go go golang rust python python python"
-	kw := ExtractKeywords(text, 2)
-	if len(kw) == 0 || kw[0] != "python" {
-		t.Errorf("keywords = %v", kw)
-	}
-}

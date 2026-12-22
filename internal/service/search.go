@@ -8,6 +8,8 @@ import (
 
 	"sift/internal/llm"
 	"sift/internal/model"
+	"sift/internal/store"
+	"sift/internal/vector"
 )
 
 // SearchService performs retrieval over dataset indexes.
@@ -41,7 +43,7 @@ func (s *SearchService) Retrieve(ctx context.Context, req *SearchRequest) (*mode
 		topK = 10
 	}
 
-	embedder, err := resolveEmbedder(s.deps, ds)
+	embedder, err := resolveEmbedder(ctx, s.deps, ds)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +65,18 @@ func (s *SearchService) Retrieve(ctx context.Context, req *SearchRequest) (*mode
 	if s.deps.MaxTopK > 0 && fetchK > s.deps.MaxTopK {
 		fetchK = s.deps.MaxTopK
 	}
-	hits, err := s.deps.Vectors.Search(ctx, ds.ID, vecs[0], fetchK)
+	// Tags/metadata/threshold are filtered inside the vector backend
+	// (see vector.SearchOptions), so the over-fetch above mostly
+	// compensates for per-document deduplication.
+	metaFilter := make(map[string]string, len(req.Metadata))
+	for k, v := range req.Metadata {
+		metaFilter[k] = fmt.Sprint(v)
+	}
+	hits, err := s.deps.Vectors.Search(ctx, ds.ID, vecs[0], fetchK, vector.SearchOptions{
+		Tags:           req.Tags,
+		Metadata:       metaFilter,
+		ScoreThreshold: req.SimilarityThreshold,
+	})
 	if err != nil {
 		return nil, model.Internal(err)
 	}
@@ -84,6 +97,25 @@ func (s *SearchService) Retrieve(ctx context.Context, req *SearchRequest) (*mode
 		return nil, model.Internal(err)
 	}
 
+	// Batch-load all referenced documents in a single query instead of
+	// issuing one GetDocument per candidate chunk.
+	docIDs := make([]string, 0, len(chunks))
+	seen := make(map[string]bool, len(chunks))
+	for _, c := range chunks {
+		if !seen[c.DocumentID] {
+			seen[c.DocumentID] = true
+			docIDs = append(docIDs, c.DocumentID)
+		}
+	}
+	page, err := s.deps.Store.ListDocuments(ctx, store.DocumentFilter{DatasetID: ds.ID, DocumentIDs: docIDs})
+	if err != nil {
+		return nil, model.Internal(err)
+	}
+	docsByID := make(map[string]*model.Document, len(page.Documents))
+	for i := range page.Documents {
+		docsByID[page.Documents[i].ID] = &page.Documents[i]
+	}
+
 	results := make([]model.SearchResult, 0, topK)
 	perDoc := map[string]int{}
 	for _, c := range chunks {
@@ -91,12 +123,14 @@ func (s *SearchService) Retrieve(ctx context.Context, req *SearchRequest) (*mode
 			break
 		}
 		score := scoreByID[c.ID]
+		doc, ok := docsByID[c.DocumentID]
+		if !ok {
+			continue // orphaned chunk; skip
+		}
+		// Safety net for vectors upserted before tag/metadata/threshold
+		// filtering moved into the vector backend.
 		if req.SimilarityThreshold > 0 && score < req.SimilarityThreshold {
 			continue
-		}
-		doc, err := s.deps.Store.GetDocument(ctx, c.DocumentID)
-		if err != nil {
-			continue // orphaned chunk; skip
 		}
 		if !matchTags(doc.Tags, req.Tags) {
 			continue
@@ -156,7 +190,7 @@ func matchMetadata(docMeta, want map[string]any) bool {
 
 // resolveEmbedder picks the dataset dense model, then the default embedding
 // model. It fails when neither is configured.
-func resolveEmbedder(deps Deps, ds *model.Dataset) (llm.Embedder, error) {
+func resolveEmbedder(ctx context.Context, deps Deps, ds *model.Dataset) (llm.Embedder, error) {
 	if ds.DenseModelID != "" {
 		if e, err := deps.LLM.Embedder(ds.DenseModelID); err == nil {
 			return e, nil
@@ -165,7 +199,7 @@ func resolveEmbedder(deps Deps, ds *model.Dataset) (llm.Embedder, error) {
 				"model_id", ds.DenseModelID, "err", err)
 		}
 	}
-	if def, err := deps.Store.FindDefaultModel(context.Background(), model.ModelTypeEmbedding); err == nil {
+	if def, err := deps.Store.FindDefaultModel(ctx, model.ModelTypeEmbedding); err == nil {
 		if e, err := deps.LLM.Embedder(def.ID); err == nil {
 			return e, nil
 		}
@@ -175,7 +209,7 @@ func resolveEmbedder(deps Deps, ds *model.Dataset) (llm.Embedder, error) {
 
 // resolveChatModel picks the dataset analysis model, then the default chat
 // model.
-func resolveChatModel(deps Deps, ds *model.Dataset) (llm.ChatModel, error) {
+func resolveChatModel(ctx context.Context, deps Deps, ds *model.Dataset) (llm.ChatModel, error) {
 	if ds.AnalysisModelID != nil && *ds.AnalysisModelID != "" {
 		if c, err := deps.LLM.ChatModel(*ds.AnalysisModelID); err == nil {
 			return c, nil
@@ -184,7 +218,7 @@ func resolveChatModel(deps Deps, ds *model.Dataset) (llm.ChatModel, error) {
 				"model_id", *ds.AnalysisModelID, "err", err)
 		}
 	}
-	if def, err := deps.Store.FindDefaultModel(context.Background(), model.ModelTypeChat); err == nil {
+	if def, err := deps.Store.FindDefaultModel(ctx, model.ModelTypeChat); err == nil {
 		if c, err := deps.LLM.ChatModel(def.ID); err == nil {
 			return c, nil
 		}
@@ -194,15 +228,15 @@ func resolveChatModel(deps Deps, ds *model.Dataset) (llm.ChatModel, error) {
 
 // resolveChatModelForDataset resolves a chat model by dataset ID, or the
 // default chat model when dataset_id is empty.
-func resolveChatModelForDataset(deps Deps, datasetID string) (llm.ChatModel, error) {
+func resolveChatModelForDataset(ctx context.Context, deps Deps, datasetID string) (llm.ChatModel, error) {
 	if datasetID != "" {
-		ds, err := deps.Store.GetDataset(context.Background(), datasetID)
+		ds, err := deps.Store.GetDataset(ctx, datasetID)
 		if err != nil {
 			return nil, mapStoreErr(err, "dataset")
 		}
-		return resolveChatModel(deps, ds)
+		return resolveChatModel(ctx, deps, ds)
 	}
-	if def, err := deps.Store.FindDefaultModel(context.Background(), model.ModelTypeChat); err == nil {
+	if def, err := deps.Store.FindDefaultModel(ctx, model.ModelTypeChat); err == nil {
 		return deps.LLM.ChatModel(def.ID)
 	}
 	return nil, model.BadRequest("no default chat model configured")
@@ -253,7 +287,7 @@ func (s *QAService) Ask(ctx context.Context, req *QARequest) (*QAResponse, error
 	if err != nil {
 		return nil, mapStoreErr(err, "dataset")
 	}
-	chat, err := resolveChatModel(s.deps, ds)
+	chat, err := resolveChatModel(ctx, s.deps, ds)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +325,7 @@ func (s *GenerateService) Generate(ctx context.Context, req *GenerateRequest) (*
 	if strings.TrimSpace(req.Query) == "" {
 		return nil, model.BadRequest("query is required")
 	}
-	chat, err := resolveChatModelForDataset(s.deps, req.DatasetID)
+	chat, err := resolveChatModelForDataset(ctx, s.deps, req.DatasetID)
 	if err != nil {
 		return nil, err
 	}

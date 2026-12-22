@@ -231,6 +231,13 @@ func (p *Pipeline) indexChunks(ctx context.Context, ds *model.Dataset, doc *mode
 		return err
 	}
 
+	// Denormalize document tags/metadata into the vector payload so
+	// search filters run in the vector backend.
+	meta := make(map[string]string, len(doc.Metadata))
+	for k, v := range doc.Metadata {
+		meta[k] = fmt.Sprint(v)
+	}
+
 	// Replace stale index
 	_ = p.vectors.DeleteByDocument(ctx, ds.ID, doc.ID)
 	_ = p.store.DeleteChunksByDocument(ctx, doc.ID)
@@ -251,6 +258,15 @@ func (p *Pipeline) indexChunks(ctx context.Context, ds *model.Dataset, doc *mode
 			return fmt.Errorf("embed batch: %w", err)
 		}
 
+		// The document may have been deleted while this batch was being
+		// embedded; stop committing and tear down whatever earlier batches
+		// already wrote so no orphaned chunks/vectors are left behind.
+		if _, err := p.store.GetDocument(ctx, doc.ID); err != nil {
+			p.removeIndex(ctx, ds.ID, doc.ID)
+			p.logger.Warn("pipeline: document deleted mid-ingest, partial index cleaned up", "doc_id", doc.ID)
+			return nil
+		}
+
 		var points []vector.Point
 		var newChunks []model.Chunk
 		for i, c := range batch {
@@ -269,6 +285,8 @@ func (p *Pipeline) indexChunks(ctx context.Context, ds *model.Dataset, doc *mode
 				DocumentID: doc.ID,
 				ChunkID:    chunkID,
 				Vectors:    vecs[i],
+				Tags:       doc.Tags,
+				Metadata:   meta,
 			})
 		}
 		if err := p.store.SaveChunks(ctx, newChunks); err != nil {
@@ -280,7 +298,20 @@ func (p *Pipeline) indexChunks(ctx context.Context, ds *model.Dataset, doc *mode
 		p.setStatus(doc.ID, model.DocStatusProcessing,
 			fmt.Sprintf("embedded %d/%d chunks", end, len(chunks)))
 	}
+	// Cover deletion that slipped in after the final batch commit.
+	if _, err := p.store.GetDocument(ctx, doc.ID); err != nil {
+		p.removeIndex(ctx, ds.ID, doc.ID)
+		p.logger.Warn("pipeline: document deleted mid-ingest, partial index cleaned up", "doc_id", doc.ID)
+		return nil
+	}
 	return nil
+}
+
+// removeIndex tears down a document's vectors and chunk rows; used when a
+// deleted document's partially built index must be cleaned up.
+func (p *Pipeline) removeIndex(ctx context.Context, datasetID, docID string) {
+	_ = p.vectors.DeleteByDocument(ctx, datasetID, docID)
+	_ = p.store.DeleteChunksByDocument(ctx, docID)
 }
 
 func (p *Pipeline) resolveEmbedder(ds *model.Dataset) (llm.Embedder, error) {

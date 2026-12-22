@@ -5,12 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"path"
 	"strings"
 	"time"
 
 	"sift/internal/model"
-	"sift/internal/pipeline"
 	"sift/internal/store"
 )
 
@@ -19,15 +19,13 @@ type DocumentService struct{ deps Deps }
 
 // UploadRequest is a document upload (file already buffered by the handler).
 type UploadRequest struct {
-	DatasetID       string
-	DocumentID      string // when set, replaces the existing document
-	FileName        string
-	Content         []byte
-	Title           string
-	Tags            []string
-	Metadata        map[string]any
-	ExtractKeywords bool
-	KeywordsOnly    bool
+	DatasetID  string
+	DocumentID string // when set, replaces the existing document
+	FileName   string
+	Content    []byte
+	Title      string
+	Tags       []string
+	Metadata   map[string]any
 }
 
 // UploadResponse mirrors the SDK's UploadDocumentResponse.
@@ -69,6 +67,11 @@ func (s *DocumentService) Upload(ctx context.Context, req *UploadRequest) (*Uplo
 		}
 		if existing.DatasetID != req.DatasetID {
 			return nil, model.BadRequest("document does not belong to dataset")
+		}
+		if existing.Status == model.DocStatusProcessing {
+			// Same reason as Update: the in-flight job holds a stale
+			// snapshot and its upsert could overwrite this replace.
+			return nil, model.Conflict("document is being processed, retry the upload later")
 		}
 		replacing = true
 		// remove stale index and old file
@@ -135,11 +138,9 @@ func (s *DocumentService) Upload(ctx context.Context, req *UploadRequest) (*Uplo
 		return nil, mapStoreErr(err, "document")
 	}
 
-	if !req.KeywordsOnly {
-		if err := s.deps.Pipeline.Submit(ctx, docID); err != nil {
-			s.setStatus(ctx, docID, model.DocStatusFailed, err.Error())
-			return nil, model.Internal(err)
-		}
+	if err := s.deps.Pipeline.Submit(ctx, docID); err != nil {
+		s.setStatus(ctx, docID, model.DocStatusFailed, err.Error())
+		return nil, model.Internal(err)
 	}
 
 	msg := "document uploaded"
@@ -212,10 +213,19 @@ type UpdateDocRequest struct {
 
 // Update patches document metadata and tags.
 func (s *DocumentService) Update(ctx context.Context, datasetID, docID string, req *UpdateDocRequest) (*model.Document, error) {
-	if _, err := s.Get(ctx, datasetID, docID); err != nil {
+	doc, err := s.Get(ctx, datasetID, docID)
+	if err != nil {
 		return nil, err
 	}
-	err := s.deps.Store.UpdateDocument(ctx, docID, func(d *model.Document) {
+	changed := req.Metadata != nil || req.Tags != nil
+	if changed && doc.Status == model.DocStatusProcessing {
+		// In-flight ingestion already snapshotted the document and its
+		// final upsert would overwrite this change with stale values.
+		// Reject with 409; the client retries once the job finishes.
+		// (pending is safe: the pipeline reads fresh values at job start.)
+		return nil, model.Conflict("document is being processed, retry the update later")
+	}
+	err = s.deps.Store.UpdateDocument(ctx, docID, func(d *model.Document) {
 		if req.Metadata != nil {
 			d.Metadata = req.Metadata
 		}
@@ -226,7 +236,23 @@ func (s *DocumentService) Update(ctx context.Context, datasetID, docID string, r
 	if err != nil {
 		return nil, mapStoreErr(err, "document")
 	}
-	return s.deps.Store.GetDocument(ctx, docID)
+	if !changed {
+		return s.deps.Store.GetDocument(ctx, docID)
+	}
+	// Refresh the denormalized vector payload so tag/metadata filters
+	// match the new values without re-embedding the document.
+	doc, err = s.deps.Store.GetDocument(ctx, docID)
+	if err != nil {
+		return nil, mapStoreErr(err, "document")
+	}
+	meta := make(map[string]string, len(doc.Metadata))
+	for k, v := range doc.Metadata {
+		meta[k] = fmt.Sprint(v)
+	}
+	if err := s.deps.Vectors.UpdatePayload(ctx, datasetID, docID, doc.Tags, meta); err != nil {
+		return nil, model.Internal(err)
+	}
+	return doc, nil
 }
 
 // Delete removes a document with its file, chunks and vectors.
@@ -241,6 +267,13 @@ func (s *DocumentService) Delete(ctx context.Context, datasetID, docID string) e
 	}
 	if doc.DatasetID != ds.ID {
 		return model.NotFound("document not found in dataset")
+	}
+	if doc.Status == model.DocStatusProcessing {
+		// An in-flight ingest commits chunks/vectors in batches and could
+		// re-commit data for this document after we delete it, leaving
+		// orphaned rows. Reject until the job finishes (same policy as
+		// Update/replace/Reindex).
+		return model.Conflict("document is being processed, retry the delete later")
 	}
 	_ = s.deps.Vectors.DeleteByDocument(ctx, ds.ID, docID)
 	_ = s.deps.Store.DeleteChunksByDocument(ctx, docID)
@@ -276,34 +309,16 @@ func (s *DocumentService) Reindex(ctx context.Context, datasetID, docID string) 
 	if err != nil {
 		return nil, err
 	}
+	if doc.Status == model.DocStatusProcessing {
+		// A job for this document is already running; enqueuing another
+		// one would only duplicate the work (and race on the payload).
+		return nil, model.Conflict("document is being processed, no need to reindex yet")
+	}
 	if err := s.deps.Pipeline.Submit(ctx, docID); err != nil {
 		return nil, model.Internal(err)
 	}
 	s.setStatus(ctx, docID, model.DocStatusPending, "queued for reindex")
 	return &ReindexResult{Message: "document queued for reindex", DocumentID: doc.ID}, nil
-}
-
-// ExtractKeywordsIfNeeded runs keyword extraction after completion when the
-// upload requested it.
-func (s *DocumentService) ExtractKeywordsIfNeeded(ctx context.Context, doc *model.Document) {
-	if doc.Metadata == nil {
-		doc.Metadata = map[string]any{}
-	}
-	if _, ok := doc.Metadata["keywords"]; ok {
-		return
-	}
-	raw, err := s.deps.Objects.Get(doc.FilePath)
-	if err != nil {
-		return
-	}
-	text := pipeline.ExtractText(doc.Filename, raw)
-	kw := pipeline.ExtractKeywords(text, 10)
-	_ = s.deps.Store.UpdateDocument(ctx, doc.ID, func(d *model.Document) {
-		if d.Metadata == nil {
-			d.Metadata = map[string]any{}
-		}
-		d.Metadata["keywords"] = kw
-	})
 }
 
 func (s *DocumentService) setStatus(ctx context.Context, docID, status, msg string) {
