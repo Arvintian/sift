@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"sift/internal/model"
-	"sift/internal/store"
+	"github.com/Arvintian/sift/internal/model"
+	"github.com/Arvintian/sift/internal/store"
 )
 
 func newFactory(t *testing.T) (*FactoryImpl, store.Store) {

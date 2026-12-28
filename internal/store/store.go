@@ -7,7 +7,7 @@ import (
 	"errors"
 	"time"
 
-	"sift/internal/model"
+	"github.com/Arvintian/sift/internal/model"
 )
 
 // ModelFilter narrows model listing.

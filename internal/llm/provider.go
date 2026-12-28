@@ -5,7 +5,7 @@ import (
 	"context"
 	"strings"
 
-	"sift/internal/model"
+	"github.com/Arvintian/sift/internal/model"
 )
 
 // ChatRequest is a chat completion request.

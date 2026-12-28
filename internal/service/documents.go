@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"sift/internal/model"
-	"sift/internal/store"
+	"github.com/Arvintian/sift/internal/model"
+	"github.com/Arvintian/sift/internal/store"
 )
 
 // DocumentService manages documents inside datasets.

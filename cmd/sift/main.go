@@ -14,14 +14,14 @@ import (
 	"strings"
 	"syscall"
 
-	"sift/internal/config"
-	"sift/internal/llm"
-	"sift/internal/object"
-	"sift/internal/pipeline"
-	"sift/internal/server"
-	"sift/internal/service"
-	"sift/internal/store"
-	"sift/internal/vector"
+	"github.com/Arvintian/sift/internal/config"
+	"github.com/Arvintian/sift/internal/llm"
+	"github.com/Arvintian/sift/internal/object"
+	"github.com/Arvintian/sift/internal/pipeline"
+	"github.com/Arvintian/sift/internal/server"
+	"github.com/Arvintian/sift/internal/service"
+	"github.com/Arvintian/sift/internal/store"
+	"github.com/Arvintian/sift/internal/vector"
 )
 
 func main() {

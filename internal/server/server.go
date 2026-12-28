@@ -8,8 +8,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"sift/internal/config"
-	"sift/internal/service"
+	"github.com/Arvintian/sift/internal/config"
+	"github.com/Arvintian/sift/internal/service"
 )
 
 // Server owns the HTTP server and its dependencies.

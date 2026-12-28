@@ -11,7 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"sift/internal/model"
+	"github.com/Arvintian/sift/internal/model"
 )
 
 func init() { gin.SetMode(gin.TestMode) }

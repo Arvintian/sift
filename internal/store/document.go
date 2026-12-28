@@ -5,7 +5,7 @@ import (
 
 	"gorm.io/gorm"
 
-	"sift/internal/model"
+	"github.com/Arvintian/sift/internal/model"
 )
 
 // ---------------------------------------------------------------------------

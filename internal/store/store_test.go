@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"sift/internal/model"
+	"github.com/Arvintian/sift/internal/model"
 )
 
 func newTestStore(t *testing.T) *GormStore {

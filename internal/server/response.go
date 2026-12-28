@@ -7,7 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"sift/internal/model"
+	"github.com/Arvintian/sift/internal/model"
 )
 
 // maxJSONBody limits request body size to 16 MiB.

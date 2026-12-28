@@ -13,11 +13,11 @@ import (
 	"sync"
 	"time"
 
-	"sift/internal/llm"
-	"sift/internal/model"
-	"sift/internal/object"
-	"sift/internal/store"
-	"sift/internal/vector"
+	"github.com/Arvintian/sift/internal/llm"
+	"github.com/Arvintian/sift/internal/model"
+	"github.com/Arvintian/sift/internal/object"
+	"github.com/Arvintian/sift/internal/store"
+	"github.com/Arvintian/sift/internal/vector"
 )
 
 // Pipeline accepts ingest jobs and processes them with a worker pool

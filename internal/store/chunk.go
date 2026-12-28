@@ -3,7 +3,7 @@ package store
 import (
 	"context"
 
-	"sift/internal/model"
+	"github.com/Arvintian/sift/internal/model"
 )
 
 // ---------------------------------------------------------------------------

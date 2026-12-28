@@ -5,8 +5,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"sift/internal/model"
-	"sift/internal/service"
+	"github.com/Arvintian/sift/internal/model"
+	"github.com/Arvintian/sift/internal/service"
 )
 
 // ---------------------------------------------------------------------------

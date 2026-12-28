@@ -19,3 +19,6 @@ coverage.html
 # env files with credentials
 .env
 *.local.yaml
+
+# local config with real credentials
+config.yaml

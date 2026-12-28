@@ -6,7 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"sift/internal/service"
+	"github.com/Arvintian/sift/internal/service"
 )
 
 // handlers carries the shared dependencies for all route handlers.

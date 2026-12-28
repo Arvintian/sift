@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"sift/internal/model"
+	"github.com/Arvintian/sift/internal/model"
 )
 
 // openAIProvider implements Embedder/ChatModel against OpenAI-compatible
