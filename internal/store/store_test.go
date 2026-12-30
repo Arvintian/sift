@@ -399,3 +399,31 @@ func TestJobStaleLeaseRecovery(t *testing.T) {
 }
 
 var _ Store = (*GormStore)(nil)
+
+func TestEnqueueJobIfBelowCapacity(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	// fill to capacity
+	for i := 0; i < 2; i++ {
+		job := &model.Job{ID: model.NewID("job"), Type: model.JobTypeIngest, Payload: "doc"}
+		if err := s.EnqueueJobIfBelow(ctx, 2, job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// at capacity: rejected, and nothing was inserted
+	if err := s.EnqueueJobIfBelow(ctx, 2, &model.Job{ID: "job_x", Type: model.JobTypeIngest, Payload: "doc"}); !errors.Is(err, ErrQueueFull) {
+		t.Errorf("expected ErrQueueFull, got %v", err)
+	}
+	if n, _ := s.CountPendingJobs(ctx); n != 2 {
+		t.Errorf("rejected job was inserted: pending = %d", n)
+	}
+
+	// leasing one frees a slot
+	if _, err := s.LeaseJob(ctx, "w1", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnqueueJobIfBelow(ctx, 2, &model.Job{ID: "job_y", Type: model.JobTypeIngest, Payload: "doc"}); err != nil {
+		t.Errorf("enqueue after lease: %v", err)
+	}
+}

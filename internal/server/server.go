@@ -2,9 +2,11 @@
 package server
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -63,9 +65,22 @@ func (s *Server) Run() error {
 	return err
 }
 
-// Shutdown gracefully stops the server.
+// shutdownTimeout bounds how long in-flight requests may finish during
+// a graceful shutdown before the server is hard-closed.
+const shutdownTimeout = 15 * time.Second
+
+// Shutdown gracefully stops the server: listening sockets are closed
+// immediately, in-flight requests get up to shutdownTimeout to finish,
+// and only then are lingering connections force-closed.
 func (s *Server) Shutdown() error {
-	return s.http.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := s.http.Shutdown(ctx); err != nil {
+		// Timeout expired: drop remaining connections.
+		_ = s.http.Close()
+		return err
+	}
+	return nil
 }
 
 func (s *Server) registerRoutes(engine *gin.Engine) {
@@ -104,9 +119,8 @@ func (s *Server) registerRoutes(engine *gin.Engine) {
 		v1.DELETE("/datasets/:id/documents/:docId", h.deleteDocument)
 		v1.POST("/datasets/:id/documents/:docId/reindex", h.reindexDocument)
 
-		// retrieval / generation
+		// retrieval / question answering
 		v1.POST("/search", h.search)
 		v1.POST("/qa", h.ask)
-		v1.POST("/generate", h.generate)
 	}
 }

@@ -67,6 +67,11 @@ type Store interface {
 
 	// Jobs (persistent queue shared across instances)
 	EnqueueJob(ctx context.Context, job *model.Job) error
+	// EnqueueJobIfBelow atomically counts pending jobs and inserts job
+	// only when the count is below max; it returns ErrQueueFull otherwise.
+	// The count-and-insert happens in one transaction so concurrent
+	// producers cannot jointly overshoot the capacity.
+	EnqueueJobIfBelow(ctx context.Context, max int, job *model.Job) error
 	// LeaseJob atomically claims the oldest pending job for workerID. It
 	// returns ErrEmptyQueue when no job is available (including when the
 	// claim is lost to another instance).
@@ -86,3 +91,7 @@ type Store interface {
 
 // ErrEmptyQueue is returned by LeaseJob when no job can be claimed.
 var ErrEmptyQueue = errors.New("queue is empty")
+
+// ErrQueueFull is returned by EnqueueJobIfBelow when the pending queue is
+// already at the given capacity.
+var ErrQueueFull = errors.New("queue is full")

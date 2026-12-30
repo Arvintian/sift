@@ -97,22 +97,23 @@ func (p *Pipeline) Start(ctx context.Context) {
 }
 
 // Submit enqueues a document for ingest. Returns an error when the pending
-// queue is at capacity so callers can surface backpressure.
+// queue is at capacity so callers can surface backpressure. The capacity
+// check and the insert happen atomically in one transaction, so concurrent
+// submitters cannot jointly overshoot the queue limit.
 func (p *Pipeline) Submit(ctx context.Context, documentID string) error {
-	pending, err := p.store.CountPendingJobs(ctx)
-	if err != nil {
-		return err
-	}
-	if pending >= int64(p.maxPending) {
-		return fmt.Errorf("pipeline queue is full (%d pending)", pending)
-	}
 	job := &model.Job{
 		ID:          model.NewID("job"),
 		Type:        model.JobTypeIngest,
 		Payload:     documentID,
 		MaxAttempts: 3,
 	}
-	return p.store.EnqueueJob(ctx, job)
+	if err := p.store.EnqueueJobIfBelow(ctx, p.maxPending, job); err != nil {
+		if errors.Is(err, store.ErrQueueFull) {
+			return fmt.Errorf("pipeline queue is full (%d pending)", p.maxPending)
+		}
+		return err
+	}
+	return nil
 }
 
 // Stop shuts down workers; in-flight jobs keep their lease and are

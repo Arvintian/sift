@@ -15,7 +15,7 @@ import (
 // SearchService performs retrieval over dataset indexes.
 type SearchService struct{ deps Deps }
 
-// SearchRequest is a retrieval request (mirrors SDK RetrieveRequest).
+// SearchRequest is a retrieval request.
 type SearchRequest struct {
 	Query               string
 	DatasetID           string
@@ -30,7 +30,6 @@ type SearchRequest struct {
 
 // Retrieve embeds the query and searches the dataset index.
 func (s *SearchService) Retrieve(ctx context.Context, req *SearchRequest) (*model.SearchResponse, error) {
-	start := time.Now()
 	if strings.TrimSpace(req.Query) == "" {
 		return nil, model.BadRequest("query is required")
 	}
@@ -38,6 +37,14 @@ func (s *SearchService) Retrieve(ctx context.Context, req *SearchRequest) (*mode
 	if err != nil {
 		return nil, mapStoreErr(err, "dataset")
 	}
+	return s.retrieve(ctx, ds, req)
+}
+
+// retrieve performs the actual search against an already-loaded dataset.
+// Callers that already resolved the dataset (e.g. QA) use this to avoid a
+// second store round-trip.
+func (s *SearchService) retrieve(ctx context.Context, ds *model.Dataset, req *SearchRequest) (*model.SearchResponse, error) {
+	start := time.Now()
 	topK := req.TopK
 	if topK <= 0 {
 		topK = 10
@@ -226,22 +233,6 @@ func resolveChatModel(ctx context.Context, deps Deps, ds *model.Dataset) (llm.Ch
 	return nil, model.BadRequest("no chat model configured for this dataset")
 }
 
-// resolveChatModelForDataset resolves a chat model by dataset ID, or the
-// default chat model when dataset_id is empty.
-func resolveChatModelForDataset(ctx context.Context, deps Deps, datasetID string) (llm.ChatModel, error) {
-	if datasetID != "" {
-		ds, err := deps.Store.GetDataset(ctx, datasetID)
-		if err != nil {
-			return nil, mapStoreErr(err, "dataset")
-		}
-		return resolveChatModel(ctx, deps, ds)
-	}
-	if def, err := deps.Store.FindDefaultModel(ctx, model.ModelTypeChat); err == nil {
-		return deps.LLM.ChatModel(def.ID)
-	}
-	return nil, model.BadRequest("no default chat model configured")
-}
-
 // ---------------------------------------------------------------------------
 // QA service
 // ---------------------------------------------------------------------------
@@ -252,7 +243,7 @@ type QAService struct {
 	search *SearchService
 }
 
-// QARequest mirrors the SDK QARequest.
+// QARequest is a question-answering request.
 type QARequest struct {
 	Query               string
 	DatasetID           string
@@ -260,9 +251,15 @@ type QARequest struct {
 	RetrievalMode       string
 	Stream              bool
 	SimilarityThreshold float64
+	// ChatHistory carries previous turns (user/assistant) for multi-turn
+	// follow-up questions. When present, the latest query is rewritten
+	// into a standalone retrieval query and the history is included in
+	// the answer prompt. The service is stateless: the client owns the
+	// conversation.
+	ChatHistory []model.ChatMessage
 }
 
-// QAResponse mirrors the SDK QAResponse.
+// QAResponse is a question-answering response.
 type QAResponse struct {
 	Answer  string               `json:"answer"`
 	Context []model.SearchResult `json:"context"`
@@ -272,17 +269,20 @@ const qaSystemPrompt = `You are a precise question-answering assistant. Answer t
 
 // Ask retrieves context then generates an answer.
 func (s *QAService) Ask(ctx context.Context, req *QARequest) (*QAResponse, error) {
-	searchResp, err := s.search.Retrieve(ctx, &SearchRequest{
-		Query:               req.Query,
-		DatasetID:           req.DatasetID,
-		TopK:                req.TopK,
-		RetrievalMode:       req.RetrievalMode,
-		SimilarityThreshold: req.SimilarityThreshold,
-	})
-	if err != nil {
-		return nil, err
-	}
+	return s.ask(ctx, req, nil)
+}
 
+// AskStream retrieves context then generates an answer, invoking onDelta
+// with each generated chunk as it arrives. It streams when the provider
+// supports SSE and falls back to a blocking call otherwise.
+func (s *QAService) AskStream(ctx context.Context, req *QARequest, onDelta func(string)) (*QAResponse, error) {
+	return s.ask(ctx, req, onDelta)
+}
+
+func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string)) (*QAResponse, error) {
+	if strings.TrimSpace(req.Query) == "" {
+		return nil, model.BadRequest("query is required")
+	}
 	ds, err := s.deps.Store.GetDataset(ctx, req.DatasetID)
 	if err != nil {
 		return nil, mapStoreErr(err, "dataset")
@@ -292,60 +292,89 @@ func (s *QAService) Ask(ctx context.Context, req *QARequest) (*QAResponse, error
 		return nil, err
 	}
 
-	answer, err := chat.Chat(ctx, buildPrompt(req.Query, searchResp.Results, qaSystemPrompt))
+	// Multi-turn: rewrite the follow-up into a standalone retrieval query
+	// so embedding search sees pronoun-free, self-contained text. Rewrite
+	// failures degrade to the raw query rather than failing the request.
+	searchQuery := req.Query
+	if len(req.ChatHistory) > 0 {
+		rewritten, err := rewriteQuery(ctx, chat, req.ChatHistory, req.Query)
+		if err != nil {
+			s.deps.Logger.Warn("qa: query rewrite failed, using raw query",
+				"dataset_id", ds.ID, "err", err)
+		} else {
+			searchQuery = rewritten
+		}
+	}
+
+	// Single dataset resolution shared by retrieval and chat-model lookup.
+	searchResp, err := s.search.retrieve(ctx, ds, &SearchRequest{
+		Query:               searchQuery,
+		DatasetID:           ds.ID,
+		TopK:                req.TopK,
+		RetrievalMode:       req.RetrievalMode,
+		SimilarityThreshold: req.SimilarityThreshold,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	prompt := buildQAPrompt(req.Query, searchResp.Results, qaSystemPrompt, req.ChatHistory)
+	var answer string
+	if onDelta != nil {
+		answer, err = chat.ChatStream(ctx, prompt, onDelta)
+	} else {
+		answer, err = chat.Chat(ctx, prompt)
+	}
 	if err != nil {
 		return nil, model.Internal(err)
 	}
 	return &QAResponse{Answer: answer, Context: searchResp.Results}, nil
 }
 
-// ---------------------------------------------------------------------------
-// Generate service
-// ---------------------------------------------------------------------------
+// maxHistoryMessages caps how many conversation turns are kept for
+// rewriting and prompting, bounding prompt growth on long conversations.
+const maxHistoryMessages = 20
 
-// GenerateService generates answers from caller-provided context.
-type GenerateService struct{ deps Deps }
+const rewriteSystemPrompt = `You are a query rewriter for a retrieval system. Given the conversation history, rewrite the user's latest message into a standalone search query that makes sense without the conversation (resolve pronouns and references). Output ONLY the rewritten query, nothing else.`
 
-// GenerateRequest mirrors the SDK GenerateRequest.
-type GenerateRequest struct {
-	Query     string
-	Context   string
-	DatasetID string
-}
+// rewriteQuery asks the chat model to turn a follow-up question into a
+// standalone retrieval query using the conversation history.
+func rewriteQuery(ctx context.Context, chat llm.ChatModel, history []model.ChatMessage, query string) (string, error) {
+	msgs := []model.ChatMessage{{Role: "system", Content: rewriteSystemPrompt}}
+	msgs = append(msgs, sanitizeHistory(history)...)
+	msgs = append(msgs, model.ChatMessage{Role: "user", Content: query})
 
-// GenerateResponse mirrors the SDK GenerateResponse.
-type GenerateResponse struct {
-	Answer string `json:"answer"`
-}
-
-const generateSystemPrompt = `You are a helpful assistant. Use the provided context to answer accurately. If the context is insufficient, say so.`
-
-// Generate answers directly from the given context (no retrieval).
-func (s *GenerateService) Generate(ctx context.Context, req *GenerateRequest) (*GenerateResponse, error) {
-	if strings.TrimSpace(req.Query) == "" {
-		return nil, model.BadRequest("query is required")
-	}
-	chat, err := resolveChatModelForDataset(ctx, s.deps, req.DatasetID)
+	out, err := chat.Chat(ctx, llm.ChatRequest{Messages: msgs})
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	messages := []model.ChatMessage{{Role: "system", Content: generateSystemPrompt}}
-	if strings.TrimSpace(req.Context) != "" {
-		messages = append(messages, model.ChatMessage{
-			Role:    "system",
-			Content: "Context:\n" + req.Context,
-		})
+	out = strings.TrimSpace(out)
+	if out == "" {
+		return "", fmt.Errorf("rewriter returned an empty query")
 	}
-	messages = append(messages, model.ChatMessage{Role: "user", Content: req.Query})
-
-	answer, err := chat.Chat(ctx, llm.ChatRequest{Messages: messages})
-	if err != nil {
-		return nil, model.Internal(err)
-	}
-	return &GenerateResponse{Answer: answer}, nil
+	return out, nil
 }
 
-func buildPrompt(query string, results []model.SearchResult, system string) llm.ChatRequest {
+// sanitizeHistory keeps only non-empty user/assistant turns, capped at the
+// most recent maxHistoryMessages entries.
+func sanitizeHistory(history []model.ChatMessage) []model.ChatMessage {
+	out := make([]model.ChatMessage, 0, len(history))
+	for _, m := range history {
+		if (m.Role != "user" && m.Role != "assistant") || strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		out = append(out, m)
+	}
+	if len(out) > maxHistoryMessages {
+		out = out[len(out)-maxHistoryMessages:]
+	}
+	return out
+}
+
+// buildQAPrompt assembles the answer prompt: system instructions, the
+// sanitized conversation history (multi-turn), then the retrieved context
+// and the current question.
+func buildQAPrompt(query string, results []model.SearchResult, system string, history []model.ChatMessage) llm.ChatRequest {
 	var sb strings.Builder
 	for i, r := range results {
 		section := ""
@@ -354,8 +383,11 @@ func buildPrompt(query string, results []model.SearchResult, system string) llm.
 		}
 		fmt.Fprintf(&sb, "[%d] (doc: %s%s)\n%s\n\n", i+1, r.DocumentTitle, section, r.Content)
 	}
-	return llm.ChatRequest{Messages: []model.ChatMessage{
-		{Role: "system", Content: system},
-		{Role: "user", Content: "Context:\n" + sb.String() + "\nQuestion: " + query},
-	}}
+	msgs := []model.ChatMessage{{Role: "system", Content: system}}
+	msgs = append(msgs, sanitizeHistory(history)...)
+	msgs = append(msgs, model.ChatMessage{
+		Role:    "user",
+		Content: "Context:\n" + sb.String() + "\nQuestion: " + query,
+	})
+	return llm.ChatRequest{Messages: msgs}
 }

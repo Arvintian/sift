@@ -28,6 +28,8 @@ type Options struct {
 	Dimension int
 	// Timeout bounds connection bootstrap (default per backend).
 	Timeout time.Duration
+	// PoolSize is the backend connection pool size (default per backend).
+	PoolSize int
 }
 
 // New builds a VectorStore for the configured driver.
@@ -40,6 +42,7 @@ func New(opts Options) (VectorStore, error) {
 			Collection: opts.Collection,
 			Dimension:  opts.Dimension,
 			Timeout:    opts.Timeout,
+			PoolSize:   opts.PoolSize,
 		})
 	default:
 		return nil, fmt.Errorf("vector: unsupported driver %q (supported: %s)",

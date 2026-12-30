@@ -1,16 +1,39 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/Arvintian/sift/internal/model"
+)
+
+// sharedClient is one tuned transport reused by every provider instance so
+// connections are pooled and kept alive across calls.
+var sharedClient = &http.Client{
+	Transport: &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	},
+}
+
+const (
+	// maxAttempts is the number of tries for retryable provider failures.
+	maxAttempts = 3
+	// retryBaseDelay is the base for exponential backoff between attempts.
+	retryBaseDelay = 500 * time.Millisecond
 )
 
 // openAIProvider implements Embedder/ChatModel against OpenAI-compatible
@@ -23,7 +46,7 @@ type openAIProvider struct {
 }
 
 func newOpenAIEmbedder(m *model.AIModel, timeout time.Duration) *openAIProvider {
-	return &openAIProvider{cfg: m.Config, model: m.ModelName, client: http.DefaultClient, timeout: timeout}
+	return &openAIProvider{cfg: m.Config, model: m.ModelName, client: sharedClient, timeout: timeout}
 }
 
 // Embed implements Embedder.
@@ -57,6 +80,17 @@ func (p *openAIProvider) Dimension() int { return 0 }
 
 // Chat implements ChatModel.
 func (p *openAIProvider) Chat(ctx context.Context, req ChatRequest) (string, error) {
+	return p.chatWithStream(ctx, req, nil)
+}
+
+// ChatStream implements ChatModel using server-sent events. delta is
+// invoked with each content chunk as it arrives; the returned string is the
+// full assembled answer.
+func (p *openAIProvider) ChatStream(ctx context.Context, req ChatRequest, delta func(string)) (string, error) {
+	return p.chatWithStream(ctx, req, delta)
+}
+
+func (p *openAIProvider) chatWithStream(ctx context.Context, req ChatRequest, delta func(string)) (string, error) {
 	msgs := make([]map[string]string, 0, len(req.Messages))
 	for _, m := range req.Messages {
 		msgs = append(msgs, map[string]string{"role": m.Role, "content": m.Content})
@@ -73,6 +107,10 @@ func (p *openAIProvider) Chat(ctx context.Context, req ChatRequest) (string, err
 	}
 	for k, v := range p.cfg.ExtraParameters {
 		body[k] = v
+	}
+
+	if delta != nil {
+		return p.postStream(ctx, "/chat/completions", body, delta)
 	}
 
 	var resp struct {
@@ -94,28 +132,76 @@ func (p *openAIProvider) Chat(ctx context.Context, req ChatRequest) (string, err
 // Name implements Embedder and ChatModel.
 func (p *openAIProvider) Name() string { return p.model }
 
+// post sends body as JSON to endpoint+path and decodes the JSON response
+// into out. Retryable failures (network errors, 429, 5xx, stream read
+// errors) are retried with exponential backoff.
 func (p *openAIProvider) post(ctx context.Context, path string, body any, out any) error {
-	base := normalizeBase(p.cfg.APIBase)
-	if base == "" {
-		base = "https://api.openai.com/v1"
-	}
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
+	endpoint := normalizeBase(p.cfg.APIBase) + path
 
-	endpoint := base + path
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		httpResp, err := p.do(ctx, endpoint, payload, false)
+		if err == nil {
+			err = decodeJSON(httpResp, out)
+		}
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable(err) || attempt == maxAttempts {
+			break
+		}
+		if sleepErr := sleepCtx(ctx, backoffDelay(attempt)); sleepErr != nil {
+			return sleepErr
+		}
+	}
+	return lastErr
+}
+
+// postStream sends body with stream=true, consumes the SSE response and
+// invokes delta with each content chunk. It returns the assembled answer.
+// Retrying is limited to connection-level failures (before any delta was
+// emitted); once streaming started, errors propagate to the caller.
+func (p *openAIProvider) postStream(ctx context.Context, path string, body map[string]any, delta func(string)) (string, error) {
+	body["stream"] = true
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	endpoint := normalizeBase(p.cfg.APIBase) + path
+
+	for attempt := 1; ; attempt++ {
+		httpResp, err := p.do(ctx, endpoint, payload, true)
+		if err != nil {
+			if !retryable(err) || attempt == maxAttempts {
+				return "", err
+			}
+			if sleepErr := sleepCtx(ctx, backoffDelay(attempt)); sleepErr != nil {
+				return "", sleepErr
+			}
+			continue
+		}
+		answer, serr := consumeSSE(httpResp.Body, delta)
+		httpResp.Body.Close()
+		if serr != nil {
+			return "", serr
+		}
+		return answer, nil
+	}
+}
+
+// do executes one HTTP request. On success the caller owns the response
+// body and must close it. 429/5xx and network errors are retryable.
+func (p *openAIProvider) do(ctx context.Context, endpoint string, payload []byte, stream bool) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if p.cfg.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
-	}
-	for k, v := range p.cfg.CustomHeaders {
-		req.Header.Set(k, v)
-	}
+	p.setHeaders(req, stream)
 
 	c := p.client
 	if p.timeout > 0 {
@@ -126,18 +212,115 @@ func (p *openAIProvider) post(ctx context.Context, path string, body any, out an
 
 	httpResp, err := c.Do(req)
 	if err != nil {
-		return fmt.Errorf("call %s: %w", endpoint, err)
+		return nil, &retryableError{err: fmt.Errorf("call %s: %w", endpoint, err)}
 	}
-	defer httpResp.Body.Close()
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
+		httpResp.Body.Close()
+		err = fmt.Errorf("%s returned %d: %s", endpoint, httpResp.StatusCode, snippet(respBody))
+		if isRetryableStatus(httpResp.StatusCode) {
+			return nil, &retryableError{err: err}
+		}
+		return nil, err
+	}
+	return httpResp, nil
+}
 
+func (p *openAIProvider) setHeaders(req *http.Request, stream bool) {
+	req.Header.Set("Content-Type", "application/json")
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	if p.cfg.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
+	}
+	for k, v := range p.cfg.CustomHeaders {
+		req.Header.Set(k, v)
+	}
+}
+
+// decodeJSON buffers and decodes a buffered JSON response body.
+func decodeJSON(httpResp *http.Response, out any) error {
+	defer httpResp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, 32<<20))
 	if err != nil {
 		return err
 	}
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		return fmt.Errorf("%s returned %d: %s", endpoint, httpResp.StatusCode, snippet(respBody))
-	}
 	return json.Unmarshal(respBody, out)
+}
+
+// consumeSSE reads an OpenAI-style SSE stream, invoking delta with each
+// content chunk, and returns the assembled answer.
+func consumeSSE(r io.Reader, delta func(string)) (string, error) {
+	var sb strings.Builder
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			continue // skip keep-alives / unknown frames
+		}
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+		if c := chunk.Choices[0].Delta.Content; c != "" {
+			sb.WriteString(c)
+			if delta != nil {
+				delta(c)
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", &retryableError{err: fmt.Errorf("read stream: %w", err)}
+	}
+	if sb.Len() == 0 {
+		return "", errors.New("stream ended without any content")
+	}
+	return sb.String(), nil
+}
+
+func isRetryableStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status >= 500
+}
+
+// retryableError marks errors worth retrying (network, 429, 5xx).
+type retryableError struct{ err error }
+
+func (e *retryableError) Error() string { return e.err.Error() }
+func (e *retryableError) Unwrap() error { return e.err }
+
+func retryable(err error) bool {
+	var re *retryableError
+	return errors.As(err, &re)
+}
+
+func backoffDelay(attempt int) time.Duration {
+	return retryBaseDelay * time.Duration(1<<(attempt-1))
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func snippet(b []byte) string {

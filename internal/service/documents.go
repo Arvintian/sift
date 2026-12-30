@@ -28,7 +28,7 @@ type UploadRequest struct {
 	Metadata   map[string]any
 }
 
-// UploadResponse mirrors the SDK's UploadDocumentResponse.
+// UploadResponse is the response payload of a document upload.
 type UploadResponse struct {
 	DocumentID string `json:"document_id"`
 	Status     string `json:"status"`
@@ -74,10 +74,14 @@ func (s *DocumentService) Upload(ctx context.Context, req *UploadRequest) (*Uplo
 			return nil, model.Conflict("document is being processed, retry the upload later")
 		}
 		replacing = true
-		// remove stale index and old file
-		_ = s.deps.Vectors.DeleteByDocument(ctx, ds.ID, docID)
-		_ = s.deps.Store.DeleteChunksByDocument(ctx, docID)
-		_ = s.deps.Objects.Delete(existing.FilePath)
+		// Remove the stale index and old file before writing the new
+		// version; abort on failure so no half-replaced state remains.
+		if err := s.removeIndex(ctx, ds.ID, docID); err != nil {
+			return nil, err
+		}
+		if err := s.deps.Objects.Delete(existing.FilePath); err != nil {
+			s.deps.Logger.Warn("delete old object file", "path", existing.FilePath, "err", err)
+		}
 	} else {
 		docID = model.NewID("doc")
 	}
@@ -275,26 +279,77 @@ func (s *DocumentService) Delete(ctx context.Context, datasetID, docID string) e
 		// Update/replace/Reindex).
 		return model.Conflict("document is being processed, retry the delete later")
 	}
-	_ = s.deps.Vectors.DeleteByDocument(ctx, ds.ID, docID)
-	_ = s.deps.Store.DeleteChunksByDocument(ctx, docID)
-	_ = s.deps.Objects.Delete(doc.FilePath)
+	// Fail fast on index cleanup so a backend failure leaves the
+	// document intact and the client can retry the whole delete.
+	if err := s.removeIndex(ctx, ds.ID, docID); err != nil {
+		return err
+	}
+	if err := s.deps.Objects.Delete(doc.FilePath); err != nil {
+		// The document row and index are already gone; a leftover raw
+		// file is harmless and can be garbage-collected later.
+		s.deps.Logger.Warn("delete object file", "path", doc.FilePath, "err", err)
+	}
 	if err := s.deps.Store.DeleteDocument(ctx, docID); err != nil {
 		return mapStoreErr(err, "document")
 	}
 	return nil
 }
 
-// BatchDelete removes multiple documents.
-func (s *DocumentService) BatchDelete(ctx context.Context, datasetID string, docIDs []string) error {
-	for _, id := range docIDs {
-		if err := s.Delete(ctx, datasetID, id); err != nil {
-			if appErr, ok := model.AsAppError(err); ok && appErr.Code == 404 {
-				continue
-			}
-			return err
-		}
+// removeIndex deletes a document's vectors and chunk rows. Vector and
+// chunk failures are returned so callers can fail fast; the object file
+// is intentionally left to the caller.
+func (s *DocumentService) removeIndex(ctx context.Context, datasetID, docID string) error {
+	if err := s.deps.Vectors.DeleteByDocument(ctx, datasetID, docID); err != nil {
+		return model.Internal(err)
+	}
+	if err := s.deps.Store.DeleteChunksByDocument(ctx, docID); err != nil {
+		return model.Internal(err)
 	}
 	return nil
+}
+
+// BatchDeleteFailure records why one document could not be deleted.
+type BatchDeleteFailure struct {
+	DocumentID string `json:"document_id"`
+	Reason     string `json:"reason"`
+	Code       int    `json:"code"`
+}
+
+// BatchDeleteResult reports per-document outcomes of a batch delete.
+type BatchDeleteResult struct {
+	Deleted int                  `json:"deleted"`
+	Failed  []BatchDeleteFailure `json:"failed"`
+}
+
+// BatchDelete removes multiple documents. It never aborts midway: every
+// document is attempted and failures are collected in the result so the
+// caller sees a partial-success report (missing documents count as
+// already deleted).
+func (s *DocumentService) BatchDelete(ctx context.Context, datasetID string, docIDs []string) (*BatchDeleteResult, error) {
+	if _, err := s.deps.Store.GetDataset(ctx, datasetID); err != nil {
+		return nil, mapStoreErr(err, "dataset")
+	}
+	result := &BatchDeleteResult{Failed: []BatchDeleteFailure{}}
+	for _, id := range docIDs {
+		err := s.Delete(ctx, datasetID, id)
+		if err == nil {
+			result.Deleted++
+			continue
+		}
+		code := 500
+		if appErr, ok := model.AsAppError(err); ok {
+			code = appErr.Code
+			if code == 404 {
+				// Already gone: count as deleted, not a failure.
+				result.Deleted++
+				continue
+			}
+		}
+		result.Failed = append(result.Failed, BatchDeleteFailure{
+			DocumentID: id, Reason: err.Error(), Code: code,
+		})
+	}
+	return result, nil
 }
 
 // ReindexResult reports a reindex submission.

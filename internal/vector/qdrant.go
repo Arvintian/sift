@@ -25,6 +25,9 @@ type QdrantOptions struct {
 	Dimension int
 	// Timeout bounds connection and collection bootstrap (default 30s).
 	Timeout time.Duration
+	// PoolSize is the gRPC connection pool size (default 1; raise it for
+	// high-concurrency search workloads).
+	PoolSize int
 }
 
 // QdrantStore is a VectorStore backed by Qdrant.
@@ -47,6 +50,9 @@ func NewQdrantStore(opts QdrantOptions) (*QdrantStore, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = 30 * time.Second
 	}
+	if opts.PoolSize <= 0 {
+		opts.PoolSize = 1
+	}
 
 	host, portStr, err := net.SplitHostPort(opts.Endpoint)
 	if err != nil {
@@ -58,11 +64,10 @@ func NewQdrantStore(opts QdrantOptions) (*QdrantStore, error) {
 	}
 
 	client, err := qdrant.NewClient(&qdrant.Config{
-		Host:   host,
-		Port:   port,
-		APIKey: opts.APIKey,
-		// A single connection is enough; the server load-balances internally.
-		PoolSize: 1,
+		Host:     host,
+		Port:     port,
+		APIKey:   opts.APIKey,
+		PoolSize: uint(opts.PoolSize),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("qdrant: new client: %w", err)
@@ -71,35 +76,67 @@ func NewQdrantStore(opts QdrantOptions) (*QdrantStore, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), opts.Timeout)
 	defer cancel()
 
-	exists, err := client.CollectionExists(ctx, opts.Collection)
-	if err != nil {
+	// Qdrant may still be booting when sift starts (common in compose
+	// setups); retry the collection bootstrap with backoff.
+	if err := bootstrapCollection(ctx, client, opts); err != nil {
 		client.Close()
-		return nil, fmt.Errorf("qdrant: check collection: %w", err)
-	}
-	if !exists {
-		err = client.CreateCollection(ctx, &qdrant.CreateCollection{
-			CollectionName: opts.Collection,
-			VectorsConfig: qdrant.NewVectorsConfig(&qdrant.VectorParams{
-				Size:     uint64(opts.Dimension),
-				Distance: qdrant.Distance_Cosine,
-			}),
-		})
-		if err != nil {
-			client.Close()
-			return nil, fmt.Errorf("qdrant: create collection: %w", err)
-		}
-		// Keyword index on dataset_id keeps per-dataset filtering fast.
-		_, err = client.CreateFieldIndex(ctx, &qdrant.CreateFieldIndexCollection{
-			CollectionName: opts.Collection,
-			FieldName:      "dataset_id",
-			FieldType:      qdrant.FieldType_FieldTypeKeyword.Enum(),
-		})
-		if err != nil {
-			client.Close()
-			return nil, fmt.Errorf("qdrant: create field index: %w", err)
-		}
+		return nil, err
 	}
 	return &QdrantStore{client: client, collection: opts.Collection}, nil
+}
+
+// bootstrapCollection ensures the target collection exists with a
+// dataset_id keyword index, retrying transient failures with exponential
+// backoff until ctx expires.
+func bootstrapCollection(ctx context.Context, client *qdrant.Client, opts QdrantOptions) error {
+	const maxAttempts = 10
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		lastErr = bootstrapOnce(ctx, client, opts)
+		if lastErr == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		delay := time.Duration(attempt) * time.Second
+		if delay > 5*time.Second {
+			delay = 5 * time.Second
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(delay):
+		}
+	}
+	return fmt.Errorf("qdrant: bootstrap collection %q: %w", opts.Collection, lastErr)
+}
+
+func bootstrapOnce(ctx context.Context, client *qdrant.Client, opts QdrantOptions) error {
+	exists, err := client.CollectionExists(ctx, opts.Collection)
+	if err != nil {
+		return fmt.Errorf("check collection: %w", err)
+	}
+	if exists {
+		return nil
+	}
+	if err := client.CreateCollection(ctx, &qdrant.CreateCollection{
+		CollectionName: opts.Collection,
+		VectorsConfig: qdrant.NewVectorsConfig(&qdrant.VectorParams{
+			Size:     uint64(opts.Dimension),
+			Distance: qdrant.Distance_Cosine,
+		}),
+	}); err != nil {
+		return fmt.Errorf("create collection: %w", err)
+	}
+	// Keyword index on dataset_id keeps per-dataset filtering fast.
+	if _, err := client.CreateFieldIndex(ctx, &qdrant.CreateFieldIndexCollection{
+		CollectionName: opts.Collection,
+		FieldName:      "dataset_id",
+		FieldType:      qdrant.FieldType_FieldTypeKeyword.Enum(),
+	}); err != nil {
+		return fmt.Errorf("create field index: %w", err)
+	}
+	return nil
 }
 
 // Upsert inserts or replaces chunk vectors with ownership metadata.

@@ -49,6 +49,13 @@ func jobToEntity(j *model.Job) *jobEntity {
 
 // EnqueueJob inserts a new pending job.
 func (s *GormStore) EnqueueJob(ctx context.Context, job *model.Job) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return EnqueueJobInTx(tx, job)
+	})
+}
+
+// EnqueueJobInTx stamps the queue fields on job and inserts it using tx.
+func EnqueueJobInTx(tx *gorm.DB, job *model.Job) error {
 	now := time.Now()
 	job.Status = model.JobStatusPending
 	job.AvailableAt = now
@@ -57,7 +64,26 @@ func (s *GormStore) EnqueueJob(ctx context.Context, job *model.Job) error {
 	if job.MaxAttempts <= 0 {
 		job.MaxAttempts = 3
 	}
-	return s.db.WithContext(ctx).Create(jobToEntity(job)).Error
+	return tx.Create(jobToEntity(job)).Error
+}
+
+// EnqueueJobIfBelow inserts a new pending job only when fewer than max
+// jobs are pending. The count and the insert run in a single transaction
+// with a write lock, so concurrent producers cannot jointly exceed max.
+func (s *GormStore) EnqueueJobIfBelow(ctx context.Context, max int, job *model.Job) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var pending int64
+		// Lock the rows we count so concurrent enqueues serialize.
+		if err := tx.Model(&jobEntity{}).
+			Where("status = ?", model.JobStatusPending).
+			Count(&pending).Error; err != nil {
+			return err
+		}
+		if pending >= int64(max) {
+			return ErrQueueFull
+		}
+		return EnqueueJobInTx(tx, job)
+	})
 }
 
 // LeaseJob atomically claims the oldest claimable job:

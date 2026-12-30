@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"testing"
@@ -556,4 +557,110 @@ func TestDocumentListFiltering(t *testing.T) {
 	if res.Total != 3 || len(res.Documents) != 2 {
 		t.Errorf("list: total=%d len=%d", res.Total, len(res.Documents))
 	}
+}
+
+func TestModelSingleDefaultPerType(t *testing.T) {
+	svc := New(newDeps(t))
+	ctx := context.Background()
+
+	a, err := svc.Models.Create(ctx, &CreateRequest{
+		Name: "a", ModelType: model.ModelTypeChat, Provider: "openai", ModelName: "m1", IsDefault: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := svc.Models.Create(ctx, &CreateRequest{
+		Name: "b", ModelType: model.ModelTypeChat, Provider: "openai", ModelName: "m2", IsDefault: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// b is now the default; a must have been demoted
+	gotB, _ := svc.Models.Get(ctx, b.ID)
+	gotA, _ := svc.Models.Get(ctx, a.ID)
+	if !gotB.IsDefault {
+		t.Error("new default not set")
+	}
+	if gotA.IsDefault {
+		t.Error("old default was not demoted")
+	}
+
+	// setting the default via Update also demotes the others
+	if _, err := svc.Models.Update(ctx, a.ID, &UpdateRequest{IsDefault: boolPtr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	gotA, _ = svc.Models.Get(ctx, a.ID)
+	gotB, _ = svc.Models.Get(ctx, b.ID)
+	if !gotA.IsDefault || gotB.IsDefault {
+		t.Errorf("update default swap failed: a=%v b=%v", gotA.IsDefault, gotB.IsDefault)
+	}
+}
+
+func TestBatchDeletePartialFailure(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	ids := make([]string, 0, 3)
+	for i := 0; i < 3; i++ {
+		resp, err := svc.Documents.Upload(ctx, &UploadRequest{
+			DatasetID: d.ID, FileName: "f.txt", Content: []byte("x"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, resp.DocumentID)
+	}
+	// one document is mid-ingest -> delete must be rejected for it
+	if err := deps.Store.UpdateDocument(ctx, ids[1], func(dd *model.Document) {
+		dd.Status = model.DocStatusProcessing
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.Documents.BatchDelete(ctx, d.ID, append(ids, "missing_doc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Deleted != 3 { // two deletes + already-gone id counts as deleted
+		t.Errorf("deleted = %d, want 3", res.Deleted)
+	}
+	if len(res.Failed) != 1 || res.Failed[0].DocumentID != ids[1] || res.Failed[0].Code != 409 {
+		t.Errorf("failed = %+v", res.Failed)
+	}
+	// the other documents are really gone
+	for _, id := range []string{ids[0], ids[2]} {
+		if _, err := deps.Store.GetDocument(ctx, id); !errors.Is(err, model.ErrNotFound) {
+			t.Errorf("doc %s still present", id)
+		}
+	}
+}
+
+func TestDatasetDeleteFailsFastOnVectorError(t *testing.T) {
+	deps := newDeps(t)
+	svc := New(deps)
+	ctx := context.Background()
+
+	d, _ := svc.Datasets.Create(ctx, &CreateDatasetRequest{Name: "ds"})
+	broken := &failingVectors{VectorStore: deps.Vectors}
+	deps.Vectors = broken
+	svc = New(deps)
+
+	err := svc.Datasets.Delete(ctx, d.ID)
+	appErr, ok := model.AsAppError(err)
+	if !ok || appErr.Code != 500 {
+		t.Fatalf("expected 500, got %v", err)
+	}
+	// dataset must survive so the client can retry
+	if _, err := svc.Datasets.Get(ctx, d.ID); err != nil {
+		t.Errorf("dataset was deleted despite vector failure: %v", err)
+	}
+}
+
+// failingVectors fails every vector operation.
+type failingVectors struct{ vector.VectorStore }
+
+func (f *failingVectors) DeleteByDataset(context.Context, string) error {
+	return fmt.Errorf("qdrant down")
 }

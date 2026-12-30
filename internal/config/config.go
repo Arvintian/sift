@@ -107,6 +107,7 @@ type QdrantVectorConfig struct {
 	Endpoint   string // gRPC address, host:port
 	APIKey     string
 	Collection string
+	PoolSize   int // gRPC connection pool size (default 1)
 }
 
 // LLMConfig LLM provider settings.
@@ -266,6 +267,7 @@ func applyVector(c *Config, s map[string]any) {
 		c.Vector.Qdrant.Endpoint = getString(q, "endpoint", c.Vector.Qdrant.Endpoint)
 		c.Vector.Qdrant.APIKey = getString(q, "api_key", c.Vector.Qdrant.APIKey)
 		c.Vector.Qdrant.Collection = getString(q, "collection", c.Vector.Qdrant.Collection)
+		c.Vector.Qdrant.PoolSize = getInt(q, "pool_size", c.Vector.Qdrant.PoolSize)
 	}
 	c.Vector.MaxTopK = getInt(s, "max_top_k", c.Vector.MaxTopK)
 	c.Vector.SearchMultiplier = getInt(s, "search_multiplier", c.Vector.SearchMultiplier)

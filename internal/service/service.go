@@ -23,7 +23,6 @@ type Services struct {
 	Documents *DocumentService
 	Search    *SearchService
 	QA        *QAService
-	Generate  *GenerateService
 }
 
 // Deps are the dependencies every service needs.
@@ -47,7 +46,6 @@ func New(d Deps) *Services {
 		Documents: &DocumentService{deps: d},
 		Search:    search,
 		QA:        &QAService{deps: d, search: search},
-		Generate:  &GenerateService{deps: d},
 	}
 }
 
@@ -112,6 +110,11 @@ func (s *ModelService) Create(ctx context.Context, req *CreateRequest) (*model.A
 	if err := s.deps.Store.SaveModel(ctx, m); err != nil {
 		return nil, model.Internal(err)
 	}
+	if m.IsDefault {
+		if err := s.clearOtherDefaults(ctx, m.ID, m.ModelType); err != nil {
+			return nil, err
+		}
+	}
 	return m, nil
 }
 
@@ -172,7 +175,37 @@ func (s *ModelService) Update(ctx context.Context, id string, req *UpdateRequest
 		return nil, mapStoreErr(err, "model")
 	}
 	s.deps.LLM.Invalidate(id)
+	if req.IsDefault != nil && *req.IsDefault {
+		existing, err := s.deps.Store.GetModel(ctx, id)
+		if err != nil {
+			return nil, mapStoreErr(err, "model")
+		}
+		if err := s.clearOtherDefaults(ctx, id, existing.ModelType); err != nil {
+			return nil, err
+		}
+	}
 	return s.deps.Store.GetModel(ctx, id)
+}
+
+// clearOtherDefaults demotes every model of the same type except keepID,
+// guaranteeing at most one default per model type.
+func (s *ModelService) clearOtherDefaults(ctx context.Context, keepID, modelType string) error {
+	list, err := s.deps.Store.ListModels(ctx, store.ModelFilter{ModelType: modelType})
+	if err != nil {
+		return model.Internal(err)
+	}
+	for i := range list {
+		if list[i].ID == keepID || !list[i].IsDefault {
+			continue
+		}
+		if err := s.deps.Store.UpdateModel(ctx, list[i].ID, func(m *model.AIModel) {
+			m.IsDefault = false
+		}); err != nil {
+			return model.Internal(err)
+		}
+		s.deps.LLM.Invalidate(list[i].ID)
+	}
+	return nil
 }
 
 // Delete removes a model.
@@ -391,8 +424,11 @@ func (s *DatasetService) Delete(ctx context.Context, id string) error {
 	if _, err := s.deps.Store.GetDataset(ctx, id); err != nil {
 		return mapStoreErr(err, "dataset")
 	}
+	// Fail fast: deleting vectors first ensures a backend failure leaves
+	// the dataset intact so the client can retry, instead of silently
+	// orphaning vectors forever.
 	if err := s.deps.Vectors.DeleteByDataset(ctx, id); err != nil {
-		s.deps.Logger.Warn("delete dataset vectors", "dataset_id", id, "err", err)
+		return model.Internal(err)
 	}
 	if err := s.deps.Store.DeleteChunksByDataset(ctx, id); err != nil {
 		return model.Internal(err)

@@ -23,6 +23,9 @@ type Embedder interface {
 // ChatModel performs chat completions.
 type ChatModel interface {
 	Chat(ctx context.Context, req ChatRequest) (string, error)
+	// ChatStream performs a streaming chat completion, invoking delta for
+	// each content chunk as it arrives. It returns the full answer.
+	ChatStream(ctx context.Context, req ChatRequest, delta func(string)) (string, error)
 	Name() string
 }
 

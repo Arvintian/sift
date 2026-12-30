@@ -132,11 +132,12 @@ func (h *handlers) batchDeleteDocuments(c *gin.Context) {
 		writeError(c, h.logger, model.BadRequest("invalid request body: %v", err))
 		return
 	}
-	if err := h.services.Documents.BatchDelete(c.Request.Context(), c.Param("id"), req.DocumentIDs); err != nil {
+	res, err := h.services.Documents.BatchDelete(c.Request.Context(), c.Param("id"), req.DocumentIDs)
+	if err != nil {
 		writeError(c, h.logger, err)
 		return
 	}
-	writeJSON(c, http.StatusOK, map[string]any{"deleted": len(req.DocumentIDs)})
+	writeJSON(c, http.StatusOK, res)
 }
 
 func (h *handlers) reindexDocument(c *gin.Context) {

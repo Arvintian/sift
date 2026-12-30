@@ -45,6 +45,7 @@ vector:
     endpoint: 127.0.0.1:6334 # gRPC address (6333 is the HTTP port)
     # api_key: ""
     collection: sift_chunks  # created with cosine distance if missing
+    # pool_size: 1            # gRPC connection pool; raise for high-concurrency search
   max_top_k: 50
   search_multiplier: 4     # fetch topK*multiplier candidates before post-filtering
 

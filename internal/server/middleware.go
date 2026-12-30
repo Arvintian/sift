@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -15,6 +17,10 @@ import (
 // authMiddleware enforces Bearer token authentication on /api/v1 routes.
 // It is registered on the /api/v1 group so /health stays public.
 func authMiddleware(token string) gin.HandlerFunc {
+	// Precomputed once: comparing fixed-length digests with
+	// subtle.ConstantTimeCompare avoids leaking the token through
+	// response-time differences.
+	tokenSum := sha256.Sum256([]byte(token))
 	return func(c *gin.Context) {
 		if token == "" {
 			c.Next()
@@ -22,7 +28,13 @@ func authMiddleware(token string) gin.HandlerFunc {
 		}
 		const prefix = "Bearer "
 		h := c.GetHeader("Authorization")
-		if !strings.HasPrefix(h, prefix) || strings.TrimPrefix(h, prefix) != token {
+		if !strings.HasPrefix(h, prefix) {
+			writeError(c, slog.Default(), model.Unauthorized("invalid or missing bearer token"))
+			c.Abort()
+			return
+		}
+		got := sha256.Sum256([]byte(strings.TrimPrefix(h, prefix)))
+		if subtle.ConstantTimeCompare(got[:], tokenSum[:]) != 1 {
 			writeError(c, slog.Default(), model.Unauthorized("invalid or missing bearer token"))
 			c.Abort()
 			return
