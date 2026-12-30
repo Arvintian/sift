@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -203,9 +204,9 @@ func (p *Pipeline) process(ctx context.Context, docID string) error {
 	if err != nil {
 		return fmt.Errorf("read object: %w", err)
 	}
-	text := ExtractText(doc.Filename, raw)
-	if text == "" {
-		return fmt.Errorf("no extractable text in %q", doc.Filename)
+	text, err := ExtractText(doc.Filename, raw)
+	if err != nil {
+		return err
 	}
 
 	// Chunk
@@ -332,4 +333,27 @@ func (p *Pipeline) setStatus(docID, status, msg string) {
 		d.Status = status
 		d.ProgressMsg = msg
 	})
+}
+
+// ExtractText converts raw file bytes into Markdown text. Only Markdown
+// files (.md / .markdown) are supported; everything else is rejected.
+//
+// Structural validation (does the content parse into blocks?) is left to
+// the chunker, which parses the document exactly once; ExtractText only
+// rejects empty content here.
+func ExtractText(filename string, data []byte) (string, error) {
+	lower := strings.ToLower(filename)
+	if !strings.HasSuffix(lower, ".md") && !strings.HasSuffix(lower, ".markdown") {
+		return "", fmt.Errorf("unsupported document type %q: only markdown (.md/.markdown) is supported", filename)
+	}
+
+	text := stripBOM(data)
+	if strings.TrimSpace(text) == "" {
+		return "", fmt.Errorf("markdown in %q is empty", filename)
+	}
+	return text, nil
+}
+
+func stripBOM(data []byte) string {
+	return strings.TrimPrefix(string(data), "\ufeff")
 }
