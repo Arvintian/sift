@@ -42,14 +42,11 @@ func (s *GormStore) GetDataset(ctx context.Context, id string) (*model.Dataset, 
 	return e.toModel(), nil
 }
 
-// ListDatasets returns datasets, optionally filtered by status.
-func (s *GormStore) ListDatasets(ctx context.Context, status string) ([]model.Dataset, error) {
-	q := s.db.WithContext(ctx).Model(&datasetEntity{})
-	if status != "" {
-		q = q.Where("status = ?", status)
-	}
+// ListDatasets returns all datasets.
+func (s *GormStore) ListDatasets(ctx context.Context) ([]model.Dataset, error) {
 	var entities []datasetEntity
-	if err := q.Order("created_at").Find(&entities).Error; err != nil {
+	if err := s.db.WithContext(ctx).Model(&datasetEntity{}).
+		Order("created_at").Find(&entities).Error; err != nil {
 		return nil, err
 	}
 	out := make([]model.Dataset, 0, len(entities))

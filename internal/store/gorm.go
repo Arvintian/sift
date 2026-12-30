@@ -1,9 +1,11 @@
 package store
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"time"
 
 	"gorm.io/driver/mysql"
@@ -41,17 +43,15 @@ type GormOptions struct {
 // NewGormStore opens (creating if needed) the database and runs
 // auto-migration.
 func NewGormStore(opts GormOptions) (*GormStore, error) {
-	// Empty queue polls surface as ErrRecordNotFound; keep them out of logs.
-	cfg := &gorm.Config{Logger: logger.New(
-		log.New(os.Stdout, "\r\n", log.LstdFlags),
-		logger.Config{
-			SlowThreshold:             200 * time.Millisecond,
-			LogLevel:                  logger.Warn,
-			IgnoreRecordNotFoundError: true,
-		},
-	)}
+	cfg := &gorm.Config{}
 	if opts.Debug {
-		cfg.Logger = logger.Default.LogMode(logger.Info)
+		// Verbose SQL trace, but drop the constant job-queue polling noise
+		// from pipeline workers (they would flood debug logs while idle).
+		cfg.Logger = quietPollLogger{newSQLLogger(logger.Info)}
+	} else {
+		// Release: Warn level keeps fast queries (incl. empty-queue polls,
+		// which surface as ErrRecordNotFound) out of the logs.
+		cfg.Logger = newSQLLogger(logger.Warn)
 	}
 
 	var db *gorm.DB
@@ -101,6 +101,35 @@ func (s *GormStore) Close() error {
 		return err
 	}
 	return sqlDB.Close()
+}
+
+// newSQLLogger builds the GORM logger used by the store.
+func newSQLLogger(level logger.LogLevel) logger.Interface {
+	return logger.New(
+		log.New(os.Stdout, "\r\n", log.LstdFlags),
+		logger.Config{
+			SlowThreshold:             200 * time.Millisecond,
+			LogLevel:                  level,
+			IgnoreRecordNotFoundError: true,
+		},
+	)
+}
+
+// quietPollLogger drops traces of the job-queue polling SQL (LeaseJob /
+// RecoverStaleJobs), which fire constantly while the queue is idle. Only
+// installed in debug mode; fc's result is memoized so the SQL string is
+// formatted once per query instead of once in the filter and again in the
+// wrapped logger.
+type quietPollLogger struct{ logger.Interface }
+
+func (l quietPollLogger) Trace(ctx context.Context, begin time.Time, fc func() (string, int64), err error) {
+	sql, rows := fc()
+	if strings.Contains(sql, "job_entities") &&
+		(strings.Contains(sql, "available_at") || strings.Contains(sql, "locked_until")) {
+		return
+	}
+	cached := func() (string, int64) { return sql, rows }
+	l.Interface.Trace(ctx, begin, cached, err)
 }
 
 func mapGormErr(err error) error {

@@ -17,10 +17,7 @@ type createDatasetReq struct {
 	Name            string              `json:"name"`
 	Description     string              `json:"description"`
 	DenseModelID    *string             `json:"dense_model_id"`
-	SparseModelID   *string             `json:"sparse_model_id"`
 	AnalysisModelID *string             `json:"analysis_model_id"`
-	RerankerModelID *string             `json:"reranker_model_id"`
-	VisionModelID   *string             `json:"vision_model_id"`
 	Config          model.DatasetConfig `json:"config"`
 }
 
@@ -32,9 +29,8 @@ func (h *handlers) createDataset(c *gin.Context) {
 	}
 	d, err := h.services.Datasets.Create(c.Request.Context(), &service.CreateDatasetRequest{
 		Name: req.Name, Description: req.Description,
-		DenseModelID: req.DenseModelID, SparseModelID: req.SparseModelID,
-		AnalysisModelID: req.AnalysisModelID, RerankerModelID: req.RerankerModelID,
-		VisionModelID: req.VisionModelID, Config: req.Config,
+		DenseModelID: req.DenseModelID, AnalysisModelID: req.AnalysisModelID,
+		Config: req.Config,
 	})
 	if err != nil {
 		writeError(c, h.logger, err)
@@ -44,7 +40,7 @@ func (h *handlers) createDataset(c *gin.Context) {
 }
 
 func (h *handlers) listDatasets(c *gin.Context) {
-	list, err := h.services.Datasets.List(c.Request.Context(), c.Query("status"))
+	list, err := h.services.Datasets.List(c.Request.Context())
 	if err != nil {
 		writeError(c, h.logger, err)
 		return
@@ -67,12 +63,8 @@ type updateDatasetReq struct {
 	Name            *string              `json:"name"`
 	Description     *string              `json:"description"`
 	DenseModelID    *string              `json:"dense_model_id"`
-	SparseModelID   *string              `json:"sparse_model_id"`
 	AnalysisModelID *string              `json:"analysis_model_id"`
-	RerankerModelID *string              `json:"reranker_model_id"`
-	VisionModelID   *string              `json:"vision_model_id"`
 	Config          *model.DatasetConfig `json:"config"`
-	Status          *string              `json:"status"`
 }
 
 func (h *handlers) updateDataset(c *gin.Context) {
@@ -83,9 +75,8 @@ func (h *handlers) updateDataset(c *gin.Context) {
 	}
 	d, err := h.services.Datasets.Update(c.Request.Context(), c.Param("id"), &service.UpdateDatasetRequest{
 		Name: req.Name, Description: req.Description,
-		DenseModelID: req.DenseModelID, SparseModelID: req.SparseModelID,
-		AnalysisModelID: req.AnalysisModelID, RerankerModelID: req.RerankerModelID,
-		VisionModelID: req.VisionModelID, Config: req.Config, Status: req.Status,
+		DenseModelID: req.DenseModelID, AnalysisModelID: req.AnalysisModelID,
+		Config: req.Config,
 	})
 	if err != nil {
 		writeError(c, h.logger, err)

@@ -135,8 +135,8 @@ func (e *testEnv) seedDataset(t *testing.T, denseModelID string) {
 	now := time.Now()
 	if err := e.store.SaveDataset(context.Background(), &model.Dataset{
 		ID: "ds1", Name: "ds", DenseModelID: denseModelID,
-		Config: model.DatasetConfig{ChunkSize: 512, ChunkOverlap: 50},
-		Status: "active", CreatedAt: now, UpdatedAt: now,
+		Config:    model.DatasetConfig{ChunkSize: 512, ChunkOverlap: 50},
+		CreatedAt: now, UpdatedAt: now,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -258,11 +258,11 @@ func TestChunkerGoldmarkBlocks(t *testing.T) {
 
 func TestNewChunkerDefaults(t *testing.T) {
 	c := NewChunker(0, -5)
-	if c.ChunkSize != 512 {
-		t.Errorf("ChunkSize = %d, want 512", c.ChunkSize)
+	if c.ChunkSize != 1024 {
+		t.Errorf("ChunkSize = %d, want 1024", c.ChunkSize)
 	}
-	if c.ChunkOverlap != 51 {
-		t.Errorf("ChunkOverlap = %d, want 51", c.ChunkOverlap)
+	if c.ChunkOverlap != 128 {
+		t.Errorf("ChunkOverlap = %d, want 128", c.ChunkOverlap)
 	}
 	c = NewChunker(100, 100)
 	if c.ChunkOverlap != 10 {
@@ -367,8 +367,8 @@ func TestNewDefaults(t *testing.T) {
 	if p.batchSz != 10 {
 		t.Errorf("BatchSize default = %d, want 10", p.batchSz)
 	}
-	if p.pollPeriod != 500*time.Millisecond {
-		t.Errorf("PollPeriod default = %v, want 500ms", p.pollPeriod)
+	if p.pollPeriod != 3*time.Second {
+		t.Errorf("PollPeriod default = %v, want 3s", p.pollPeriod)
 	}
 	if p.lease != 10*time.Minute {
 		t.Errorf("Lease default = %v, want 10m", p.lease)
@@ -715,8 +715,8 @@ func TestIngestCleanupOnMidFlightDeletion(t *testing.T) {
 	now := time.Now()
 	if err := st.SaveDataset(context.Background(), &model.Dataset{
 		ID: "ds1", Name: "ds", DenseModelID: "emb1",
-		Config: model.DatasetConfig{ChunkSize: 30, ChunkOverlap: 10},
-		Status: "active", CreatedAt: now, UpdatedAt: now,
+		Config:    model.DatasetConfig{ChunkSize: 30, ChunkOverlap: 10},
+		CreatedAt: now, UpdatedAt: now,
 	}); err != nil {
 		t.Fatal(err)
 	}

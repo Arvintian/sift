@@ -100,7 +100,7 @@ func (h *handlers) deleteModel(c *gin.Context) {
 }
 
 type checkModelReq struct {
-	Provider  string              `json:"provider"`
+	ModelType string              `json:"model_type"`
 	ModelName string              `json:"model_name"`
 	Config    model.AIModelConfig `json:"config"`
 }
@@ -112,7 +112,7 @@ func (h *handlers) checkModel(c *gin.Context) {
 		return
 	}
 	res, err := h.services.Models.Check(c.Request.Context(), &service.CheckRequest{
-		Provider: req.Provider, ModelName: req.ModelName, Config: req.Config,
+		ModelType: req.ModelType, ModelName: req.ModelName, Config: req.Config,
 	})
 	if err != nil {
 		writeError(c, h.logger, err)

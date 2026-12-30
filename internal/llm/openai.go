@@ -357,14 +357,17 @@ func cfgTimeout(cfg model.AIModelConfig) time.Duration {
 	return 60 * time.Second
 }
 
-// CheckOpenAI validates a provider/model configuration.
-func CheckOpenAI(ctx context.Context, provider, modelName string, cfg model.AIModelConfig) error {
-	if !strings.HasPrefix(provider, "openai") && provider != "custom" {
-		// Only OpenAI-compatible providers are probed live; others pass syntax check.
-		if modelName == "" {
-			return fmt.Errorf("model_name is required")
-		}
-		return nil
+// checkOpenAI validates a provider/model configuration by probing it live.
+// All providers speak the OpenAI protocol; modelType selects the probe call
+// (embedding models are probed via /embeddings, everything else via a chat
+// completion).
+func checkOpenAI(ctx context.Context, modelType, modelName string, cfg model.AIModelConfig) error {
+	if modelName == "" {
+		return fmt.Errorf("model_name is required")
 	}
-	return probe(ctx, cfg, modelName, model.ModelTypeChat)
+	kind := model.ModelTypeChat
+	if modelType == model.ModelTypeEmbedding {
+		kind = model.ModelTypeEmbedding
+	}
+	return probe(ctx, cfg, modelName, kind)
 }

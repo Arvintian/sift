@@ -180,12 +180,8 @@ func TestRetryHelpers(t *testing.T) {
 	}
 }
 
-func TestCheckOpenAINonOpenAIProvider(t *testing.T) {
-	// non-openai providers only get a syntax check
-	if err := CheckOpenAI(context.Background(), "ollama", "llama3", model.AIModelConfig{}); err != nil {
-		t.Errorf("syntax check failed: %v", err)
-	}
-	if err := CheckOpenAI(context.Background(), "ollama", "", model.AIModelConfig{}); err == nil {
-		t.Error("missing model_name should fail syntax check")
+func TestCheckOpenAIRequiresModelName(t *testing.T) {
+	if err := checkOpenAI(context.Background(), model.ModelTypeChat, "", model.AIModelConfig{}); err == nil {
+		t.Error("missing model_name should fail")
 	}
 }

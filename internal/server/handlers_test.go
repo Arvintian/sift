@@ -286,9 +286,15 @@ func TestModelHandlers(t *testing.T) {
 		t.Errorf("update = %d %s", w.Code, w.Body.String())
 	}
 
-	// check: non-openai provider passes syntax check
+	// check: live probe against a stub OpenAI-compatible endpoint
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"1","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"pong"}}]}`)
+	}))
+	defer stub.Close()
 	w = e.doJSON(t, "POST", "/api/v1/models/check", map[string]any{
-		"provider": "ollama", "model_name": "llama3",
+		"model_name": "llama3",
+		"config":     map[string]any{"api_base": stub.URL},
 	})
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"valid":true`) {
 		t.Errorf("check = %d %s", w.Code, w.Body.String())

@@ -22,3 +22,18 @@ coverage.html
 
 # local config with real credentials
 config.yaml
+
+# web UI: dependencies & build artifacts
+/web/node_modules/
+/web/dist/
+/web/.vite/
+*.tsbuildinfo
+
+# npm / package manager noise
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# embedded UI copy (keep only the placeholder so `go:embed` always builds)
+/internal/server/webdist/*
+!/internal/server/webdist/placeholder.txt

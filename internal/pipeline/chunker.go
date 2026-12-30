@@ -32,10 +32,13 @@ type Chunker struct {
 // NewChunker validates and builds a chunker with sane defaults.
 func NewChunker(size, overlap int) *Chunker {
 	if size <= 0 {
-		size = 512
+		size = 1024
 	}
 	if overlap < 0 || overlap >= size {
-		overlap = size / 10
+		overlap = 128
+		if overlap >= size {
+			overlap = size / 10
+		}
 	}
 	return &Chunker{ChunkSize: size, ChunkOverlap: overlap, md: goldmark.New()}
 }

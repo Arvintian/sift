@@ -46,7 +46,7 @@ type Store interface {
 	SaveDataset(ctx context.Context, d *model.Dataset) error
 	UpdateDataset(ctx context.Context, id string, fn func(*model.Dataset)) error
 	GetDataset(ctx context.Context, id string) (*model.Dataset, error)
-	ListDatasets(ctx context.Context, status string) ([]model.Dataset, error)
+	ListDatasets(ctx context.Context) ([]model.Dataset, error)
 	DeleteDataset(ctx context.Context, id string) error
 
 	// Documents

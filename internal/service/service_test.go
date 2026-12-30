@@ -176,8 +176,8 @@ func TestDatasetServiceCreateDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// unset overlap stays 0 (no overlap); only invalid values get defaults
-	if d.Config.ChunkSize != 512 || d.Config.ChunkOverlap != 0 {
+	// unset config falls back to system defaults
+	if d.Config.ChunkSize != 1024 || d.Config.ChunkOverlap != 128 {
 		t.Errorf("config defaults: %+v", d.Config)
 	}
 	if _, err := svc.Datasets.Create(context.Background(), &CreateDatasetRequest{}); err == nil {

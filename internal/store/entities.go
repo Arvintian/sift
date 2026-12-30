@@ -33,12 +33,8 @@ type datasetEntity struct {
 	Name            string
 	Description     string
 	DenseModelID    string `gorm:"index"`
-	SparseModelID   *string
 	AnalysisModelID *string
-	RerankerModelID *string
-	VisionModelID   *string
 	Config          jsonValue `gorm:"type:text"`
-	Status          string    `gorm:"index"`
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
@@ -142,9 +138,7 @@ func modelToEntity(m *model.AIModel) *modelEntity {
 func (e *datasetEntity) toModel() *model.Dataset {
 	d := &model.Dataset{
 		ID: e.ID, Name: e.Name, Description: e.Description,
-		DenseModelID: e.DenseModelID, SparseModelID: e.SparseModelID,
-		AnalysisModelID: e.AnalysisModelID, RerankerModelID: e.RerankerModelID,
-		VisionModelID: e.VisionModelID, Status: e.Status,
+		DenseModelID: e.DenseModelID, AnalysisModelID: e.AnalysisModelID,
 		CreatedAt: e.CreatedAt, UpdatedAt: e.UpdatedAt,
 	}
 	fromJSON(e.Config, &d.Config)
@@ -154,10 +148,8 @@ func (e *datasetEntity) toModel() *model.Dataset {
 func datasetToEntity(d *model.Dataset) *datasetEntity {
 	return &datasetEntity{
 		ID: d.ID, Name: d.Name, Description: d.Description,
-		DenseModelID: d.DenseModelID, SparseModelID: d.SparseModelID,
-		AnalysisModelID: d.AnalysisModelID, RerankerModelID: d.RerankerModelID,
-		VisionModelID: d.VisionModelID, Config: toJSON(d.Config),
-		Status: d.Status, CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
+		DenseModelID: d.DenseModelID, AnalysisModelID: d.AnalysisModelID,
+		Config: toJSON(d.Config), CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt,
 	}
 }
 

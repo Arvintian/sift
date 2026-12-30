@@ -24,8 +24,6 @@ type ModelType = string
 const (
 	ModelTypeChat      = "chat"
 	ModelTypeEmbedding = "embedding"
-	ModelTypeReranker  = "reranker"
-	ModelTypeVision    = "vision"
 )
 
 // AIModel is an AI model record.
@@ -87,12 +85,8 @@ type Dataset struct {
 	Name            string        `json:"name"`
 	Description     string        `json:"description"`
 	DenseModelID    string        `json:"dense_model_id"`
-	SparseModelID   *string       `json:"sparse_model_id,omitempty"`
 	AnalysisModelID *string       `json:"analysis_model_id,omitempty"`
-	RerankerModelID *string       `json:"reranker_model_id,omitempty"`
-	VisionModelID   *string       `json:"vision_model_id,omitempty"`
 	Config          DatasetConfig `json:"config"`
-	Status          string        `json:"status"`
 	CreatedAt       time.Time     `json:"created_at"`
 	UpdatedAt       time.Time     `json:"updated_at"`
 }

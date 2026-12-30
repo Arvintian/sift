@@ -99,8 +99,8 @@ func timeoutOf(m *model.AIModel) time.Duration {
 }
 
 // Check validates a provider configuration without persisting it.
-func (f *FactoryImpl) Check(ctx context.Context, provider, modelName string, cfg model.AIModelConfig) error {
-	return CheckOpenAI(ctx, provider, modelName, cfg)
+func (f *FactoryImpl) Check(ctx context.Context, modelType, modelName string, cfg model.AIModelConfig) error {
+	return checkOpenAI(ctx, modelType, modelName, cfg)
 }
 
 // Invalidate drops cached clients (call after model updates).

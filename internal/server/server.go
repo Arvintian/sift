@@ -123,4 +123,7 @@ func (s *Server) registerRoutes(engine *gin.Engine) {
 		v1.POST("/search", h.search)
 		v1.POST("/qa", h.ask)
 	}
+
+	// Serve the embedded web UI; unknown non-API paths fall back to the SPA.
+	engine.NoRoute(s.serveWeb)
 }

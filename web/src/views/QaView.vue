@@ -1,0 +1,299 @@
+<script setup lang="ts">
+import { nextTick, onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { Promotion, Delete, Document } from '@element-plus/icons-vue'
+import { askStream, listDatasets } from '../api'
+import { apiError } from '../api/client'
+import type { Dataset, ChatMessage, SearchResult } from '../api/types'
+
+interface UiMessage {
+  role: 'user' | 'assistant'
+  content: string
+  context?: SearchResult[]
+  streaming?: boolean
+  error?: boolean
+}
+
+const datasets = ref<Dataset[]>([])
+const messages = ref<UiMessage[]>([])
+const input = ref('')
+const sending = ref(false)
+let abort: AbortController | null = null
+
+const settings = reactive({
+  dataset_id: '' as string,
+  top_k: 5,
+  retrieval_mode: 'full',
+  similarity_threshold: 0,
+  use_history: true,
+})
+
+const ctxVisible = ref(false)
+const ctxItems = ref<SearchResult[]>([])
+
+async function loadDatasets() {
+  try {
+    datasets.value = await listDatasets()
+  } catch (e) {
+    ElMessage.error(apiError(e).message)
+  }
+}
+
+function showContext(items: SearchResult[]) {
+  ctxItems.value = items
+  ctxVisible.value = true
+}
+
+async function send() {
+  const q = input.value.trim()
+  if (!q || sending.value) return
+  input.value = ''
+  messages.value.push({ role: 'user', content: q })
+  const assistant: UiMessage = { role: 'assistant', content: '', streaming: true }
+  messages.value.push(assistant)
+  await scrollBottom()
+
+  sending.value = true
+  abort = new AbortController()
+  try {
+    const history: ChatMessage[] = settings.use_history
+      ? messages.value
+          .slice(0, -1) // exclude the streaming placeholder
+          .filter((m) => !m.error)
+          .map((m) => ({ role: m.role, content: m.content }))
+      : []
+
+    const final = await askStream(
+      {
+        query: q,
+        dataset_id: settings.dataset_id || undefined,
+        top_k: settings.top_k,
+        retrieval_mode: settings.retrieval_mode,
+        similarity_threshold: settings.similarity_threshold,
+        chat_history: history.length ? history : undefined,
+      },
+      (delta) => {
+        assistant.content += delta
+        scrollBottom()
+      },
+      abort.signal,
+    )
+    assistant.content = final.answer || assistant.content
+    assistant.context = final.context
+  } catch (e) {
+    if ((e as Error).name === 'AbortError') {
+      assistant.content += ' (已停止生成)'
+    } else {
+      assistant.error = true
+      assistant.content = apiError(e).message
+    }
+  } finally {
+    assistant.streaming = false
+    sending.value = false
+    abort = null
+    await scrollBottom()
+  }
+}
+
+function stop() {
+  abort?.abort()
+}
+
+function clear() {
+  messages.value = []
+}
+
+const listRef = ref<HTMLElement>()
+async function scrollBottom() {
+  await nextTick()
+  const el = listRef.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+
+onMounted(loadDatasets)
+</script>
+
+<template>
+  <div class="qa-layout">
+    <div class="qa-main">
+      <div class="qa-messages" ref="listRef">
+        <el-empty
+          v-if="!messages.length"
+          description="基于知识库提问,回答将附带引用来源"
+          style="margin-top: 80px"
+        />
+        <div
+          v-for="(m, i) in messages"
+          :key="i"
+          class="msg"
+          :class="m.role"
+        >
+          <div class="bubble" :class="{ error: m.error }">
+            <span style="white-space: pre-wrap">{{ m.content }}</span>
+            <span v-if="m.streaming && !m.content" class="text-muted">思考中…</span>
+            <span v-if="m.streaming" class="cursor">▍</span>
+          </div>
+          <div v-if="m.context?.length" class="refs">
+            <el-tag
+              size="small"
+              type="info"
+              style="cursor: pointer"
+              @click="showContext(m.context!)"
+            >
+              <el-icon><Document /></el-icon>
+              {{ m.context.length }} 条引用
+            </el-tag>
+          </div>
+        </div>
+      </div>
+
+      <div class="qa-input">
+        <el-input
+          v-model="input"
+          type="textarea"
+          :rows="2"
+          resize="none"
+          placeholder="输入问题,Enter 发送,Shift+Enter 换行"
+          @keydown.enter.exact.prevent="send"
+        />
+        <div class="qa-actions">
+          <div>
+            <el-button v-if="sending" @click="stop">停止</el-button>
+            <el-button v-else type="primary" :icon="Promotion" :disabled="!input.trim()" @click="send">
+              发送
+            </el-button>
+            <el-button :icon="Delete" @click="clear">清空</el-button>
+          </div>
+          <el-checkbox v-model="settings.use_history" size="small">携带对话历史</el-checkbox>
+        </div>
+      </div>
+    </div>
+
+    <el-aside width="280px" class="qa-settings">
+      <h3>设置</h3>
+      <el-form label-position="top" size="small">
+        <el-form-item label="数据集">
+          <el-select v-model="settings.dataset_id" clearable placeholder="全部" style="width: 100%">
+            <el-option v-for="d in datasets" :key="d.id" :label="d.name" :value="d.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="检索模式">
+          <el-select v-model="settings.retrieval_mode" style="width: 100%">
+            <el-option label="full(向量+全文)" value="full" />
+            <el-option label="smart(智能混合)" value="smart" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="Top K">
+          <el-input-number v-model="settings.top_k" :min="1" :max="50" style="width: 100%" />
+        </el-form-item>
+        <el-form-item label="相似度阈值">
+          <el-slider v-model="settings.similarity_threshold" :min="0" :max="1" :step="0.05" />
+        </el-form-item>
+      </el-form>
+    </el-aside>
+
+    <!-- citation drawer -->
+    <el-drawer v-model="ctxVisible" title="引用来源" size="480px">
+      <el-card
+        v-for="(c, i) in ctxItems"
+        :key="c.chunk_id"
+        style="margin-bottom: 12px"
+      >
+        <div style="display: flex; justify-content: space-between">
+          <strong>#{{ i + 1 }} {{ c.document_title }}</strong>
+          <el-tag size="small">{{ c.score.toFixed(4) }}</el-tag>
+        </div>
+        <div v-if="c.section_title" class="text-muted">{{ c.section_title }}</div>
+        <div class="ctx-content">{{ c.content }}</div>
+      </el-card>
+    </el-drawer>
+  </div>
+</template>
+
+<style scoped>
+.qa-layout {
+  display: flex;
+  height: 100%;
+}
+.qa-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.qa-messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px 24px;
+}
+.msg {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 16px;
+}
+.msg.user {
+  align-items: flex-end;
+}
+.msg.assistant {
+  align-items: flex-start;
+}
+.bubble {
+  max-width: 76%;
+  padding: 10px 14px;
+  border-radius: 10px;
+  line-height: 1.6;
+  white-space: normal;
+  word-break: break-word;
+}
+.msg.user .bubble {
+  background: #409eff;
+  color: #fff;
+}
+.msg.assistant .bubble {
+  background: #fff;
+  border: 1px solid #e4e7ed;
+}
+.bubble.error {
+  background: #fef0f0;
+  border-color: #fde2e2;
+  color: #f56c6c;
+}
+.cursor {
+  animation: blink 1s step-start infinite;
+}
+@keyframes blink {
+  50% { opacity: 0; }
+}
+.refs {
+  margin-top: 6px;
+}
+.qa-input {
+  border-top: 1px solid #e4e7ed;
+  background: #fff;
+  padding: 12px 16px;
+}
+.qa-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 8px;
+}
+.qa-settings {
+  background: #fff;
+  border-left: 1px solid #e4e7ed;
+  padding: 16px;
+  width: 280px;
+  overflow-y: auto;
+}
+.qa-settings h3 {
+  margin: 0 0 12px;
+}
+.ctx-content {
+  margin-top: 8px;
+  white-space: pre-wrap;
+  line-height: 1.6;
+  max-height: 200px;
+  overflow: auto;
+  color: #606266;
+}
+</style>

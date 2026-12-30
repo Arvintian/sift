@@ -48,7 +48,7 @@ type Options struct {
 	// BatchSize is the embedding batch size.
 	BatchSize int
 	// PollPeriod is how long workers wait when the queue is empty
-	// (default 500ms).
+	// (default 3s).
 	PollPeriod time.Duration
 	// Lease is how long a claimed job stays reserved before other
 	// instances may recover it (default 10m).
@@ -67,7 +67,7 @@ func New(st store.Store, obj object.ObjectStore, vs vector.VectorStore, f *llm.F
 		opts.BatchSize = 10
 	}
 	if opts.PollPeriod <= 0 {
-		opts.PollPeriod = 500 * time.Millisecond
+		opts.PollPeriod = 3 * time.Second
 	}
 	if opts.Lease <= 0 {
 		opts.Lease = 10 * time.Minute
@@ -316,15 +316,24 @@ func (p *Pipeline) removeIndex(ctx context.Context, datasetID, docID string) {
 	_ = p.store.DeleteChunksByDocument(ctx, docID)
 }
 
+// resolveEmbedder picks the dataset dense model, then falls back to the
+// default embedding model (matching the search path). Fails when neither
+// is configured.
 func (p *Pipeline) resolveEmbedder(ds *model.Dataset) (llm.Embedder, error) {
-	if ds.DenseModelID == "" {
-		return nil, fmt.Errorf("dataset %s has no dense (embedding) model configured", ds.ID)
+	if ds.DenseModelID != "" {
+		if e, err := p.factory.Embedder(ds.DenseModelID); err == nil {
+			return e, nil
+		} else {
+			p.logger.Warn("pipeline: dense model unavailable, falling back to default",
+				"dataset_id", ds.ID, "model_id", ds.DenseModelID, "err", err)
+		}
 	}
-	e, err := p.factory.Embedder(ds.DenseModelID)
-	if err != nil {
-		return nil, fmt.Errorf("resolve embedding model %s: %w", ds.DenseModelID, err)
+	if def, err := p.store.FindDefaultModel(context.Background(), model.ModelTypeEmbedding); err == nil {
+		if e, err := p.factory.Embedder(def.ID); err == nil {
+			return e, nil
+		}
 	}
-	return e, nil
+	return nil, fmt.Errorf("no embedding model configured for dataset %s (set a dense model or mark a default embedding model)", ds.ID)
 }
 
 func (p *Pipeline) setStatus(docID, status, msg string) {

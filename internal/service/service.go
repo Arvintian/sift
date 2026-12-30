@@ -87,7 +87,7 @@ func (s *ModelService) Create(ctx context.Context, req *CreateRequest) (*model.A
 		return nil, model.BadRequest("name, model_type and model_name are required")
 	}
 	switch req.ModelType {
-	case model.ModelTypeChat, model.ModelTypeEmbedding, model.ModelTypeReranker, model.ModelTypeVision:
+	case model.ModelTypeChat, model.ModelTypeEmbedding:
 	default:
 		return nil, model.BadRequest("invalid model_type %q", req.ModelType)
 	}
@@ -271,7 +271,7 @@ func (s *ModelService) Upsert(ctx context.Context, req *UpsertRequest) (*UpsertR
 
 // CheckRequest validates a model configuration.
 type CheckRequest struct {
-	Provider  string
+	ModelType string // chat | embedding; picks the probe call
 	ModelName string
 	Config    model.AIModelConfig
 }
@@ -285,7 +285,7 @@ type CheckResult struct {
 
 // Check probes the provider with the given configuration.
 func (s *ModelService) Check(ctx context.Context, req *CheckRequest) (*CheckResult, error) {
-	err := s.deps.LLM.Check(ctx, req.Provider, req.ModelName, req.Config)
+	err := s.deps.LLM.Check(ctx, req.ModelType, req.ModelName, req.Config)
 	if err != nil {
 		return &CheckResult{Valid: false, Error: err.Error()}, nil
 	}
@@ -304,10 +304,7 @@ type CreateDatasetRequest struct {
 	Name            string
 	Description     string
 	DenseModelID    *string
-	SparseModelID   *string
 	AnalysisModelID *string
-	RerankerModelID *string
-	VisionModelID   *string
 	Config          model.DatasetConfig
 }
 
@@ -316,12 +313,8 @@ type UpdateDatasetRequest struct {
 	Name            *string
 	Description     *string
 	DenseModelID    *string
-	SparseModelID   *string
 	AnalysisModelID *string
-	RerankerModelID *string
-	VisionModelID   *string
 	Config          *model.DatasetConfig
-	Status          *string
 }
 
 // Create persists a new dataset.
@@ -336,22 +329,21 @@ func (s *DatasetService) Create(ctx context.Context, req *CreateDatasetRequest) 
 	}
 	cfg := req.Config
 	if cfg.ChunkSize <= 0 {
-		cfg.ChunkSize = 512
+		cfg.ChunkSize = 1024
 	}
-	if cfg.ChunkOverlap < 0 || cfg.ChunkOverlap >= cfg.ChunkSize {
-		cfg.ChunkOverlap = cfg.ChunkSize / 10
+	if cfg.ChunkOverlap <= 0 || cfg.ChunkOverlap >= cfg.ChunkSize {
+		cfg.ChunkOverlap = 128
+		if cfg.ChunkOverlap >= cfg.ChunkSize {
+			cfg.ChunkOverlap = cfg.ChunkSize / 10
+		}
 	}
 	d := &model.Dataset{
 		ID:              model.NewID("ds"),
 		Name:            req.Name,
 		Description:     req.Description,
 		DenseModelID:    deref(req.DenseModelID),
-		SparseModelID:   req.SparseModelID,
 		AnalysisModelID: req.AnalysisModelID,
-		RerankerModelID: req.RerankerModelID,
-		VisionModelID:   req.VisionModelID,
 		Config:          cfg,
-		Status:          "active",
 		CreatedAt:       time.Now(),
 		UpdatedAt:       time.Now(),
 	}
@@ -361,9 +353,9 @@ func (s *DatasetService) Create(ctx context.Context, req *CreateDatasetRequest) 
 	return d, nil
 }
 
-// List returns datasets filtered by status.
-func (s *DatasetService) List(ctx context.Context, status string) ([]model.Dataset, error) {
-	list, err := s.deps.Store.ListDatasets(ctx, status)
+// List returns all datasets.
+func (s *DatasetService) List(ctx context.Context) ([]model.Dataset, error) {
+	list, err := s.deps.Store.ListDatasets(ctx)
 	if err != nil {
 		return nil, model.Internal(err)
 	}
@@ -394,23 +386,11 @@ func (s *DatasetService) Update(ctx context.Context, id string, req *UpdateDatas
 		if req.DenseModelID != nil {
 			d.DenseModelID = *req.DenseModelID
 		}
-		if req.SparseModelID != nil {
-			d.SparseModelID = req.SparseModelID
-		}
 		if req.AnalysisModelID != nil {
 			d.AnalysisModelID = req.AnalysisModelID
 		}
-		if req.RerankerModelID != nil {
-			d.RerankerModelID = req.RerankerModelID
-		}
-		if req.VisionModelID != nil {
-			d.VisionModelID = req.VisionModelID
-		}
 		if req.Config != nil {
 			d.Config = *req.Config
-		}
-		if req.Status != nil {
-			d.Status = *req.Status
 		}
 	})
 	if err != nil {

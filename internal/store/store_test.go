@@ -143,7 +143,7 @@ func TestDatasetDocumentChunkLifecycle(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 
-	ds := &model.Dataset{ID: "ds_1", Name: "d", Status: "active",
+	ds := &model.Dataset{ID: "ds_1", Name: "d",
 		Config: model.DatasetConfig{ChunkSize: 512}, CreatedAt: now(), UpdatedAt: now()}
 	if err := s.SaveDataset(ctx, ds); err != nil {
 		t.Fatal(err)
