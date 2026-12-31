@@ -2,7 +2,7 @@ import http, { request, getToken } from './client'
 import type {
   AIModel, CheckResult, UpsertResult,
   Dataset, DatasetStats,
-  Document, DocumentList, UploadResult, BatchDeleteResult, ReindexResult,
+  Document, DocumentList, ChunkList, UploadResult, BatchDeleteResult, ReindexResult,
   SearchResponse, QAResponse, ChatMessage,
 } from './types'
 
@@ -76,6 +76,15 @@ export function uploadDocument(datasetId: string, file: File, extra?: { title?: 
     }),
   )
 }
+
+// getDocumentRaw fetches the original file as a blob (bypasses the JSON
+// envelope); callers create an object URL to preview/download it.
+export const getDocumentRaw = (datasetId: string, docId: string) =>
+  http.get<Blob>(`/datasets/${datasetId}/documents/${docId}/raw`, { responseType: 'blob' })
+    .then((resp) => resp.data)
+
+export const listDocumentChunks = (datasetId: string, docId: string) =>
+  request<ChunkList>(() => http.get(`/datasets/${datasetId}/documents/${docId}/chunks`))
 
 export const updateDocument = (datasetId: string, docId: string, body: { metadata?: Record<string, unknown>; tags?: string[] }) =>
   request<Document>(() => http.patch(`/datasets/${datasetId}/documents/${docId}`, body))

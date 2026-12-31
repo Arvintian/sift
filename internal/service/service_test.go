@@ -664,3 +664,19 @@ type failingVectors struct{ vector.VectorStore }
 func (f *failingVectors) DeleteByDataset(context.Context, string) error {
 	return fmt.Errorf("qdrant down")
 }
+
+func TestNormalizeRetrievalMode(t *testing.T) {
+	cases := map[string]string{
+		"standard": modeStandard,
+		"deep":     modeDeep,
+		// unknown / empty fall back to standard
+		"":       modeStandard,
+		"smart":  modeStandard,
+		"hybrid": modeStandard,
+	}
+	for in, want := range cases {
+		if got := normalizeRetrievalMode(in); got != want {
+			t.Errorf("normalizeRetrievalMode(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

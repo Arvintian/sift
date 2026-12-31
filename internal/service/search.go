@@ -15,12 +15,27 @@ import (
 // SearchService performs retrieval over dataset indexes.
 type SearchService struct{ deps Deps }
 
+// Retrieval modes.
+const (
+	modeStandard = "standard" // vector recall with the configured over-fetch
+	modeDeep     = "deep"     // larger candidate pool; more recall, higher latency
+)
+
+// normalizeRetrievalMode maps the API's retrieval_mode to an internal
+// mode; anything other than "deep" (including unknown values) is standard.
+func normalizeRetrievalMode(mode string) string {
+	if mode == modeDeep {
+		return modeDeep
+	}
+	return modeStandard
+}
+
 // SearchRequest is a retrieval request.
 type SearchRequest struct {
 	Query               string
 	DatasetID           string
 	TopK                int
-	RetrievalMode       string // full | smart
+	RetrievalMode       string // standard | deep
 	SimilarityThreshold float64
 	Metadata            map[string]any
 	Tags                []string
@@ -60,12 +75,12 @@ func (s *SearchService) retrieve(ctx context.Context, ds *model.Dataset, req *Se
 	}
 
 	// Over-fetch so post-filtering (tags/metadata/threshold) still yields
-	// enough results. "smart" mode over-fetches more aggressively.
+	// enough results. "deep" mode over-fetches more aggressively.
 	multiplier := s.deps.SearchMultiplier
 	if multiplier <= 0 {
 		multiplier = 4
 	}
-	if req.RetrievalMode == "smart" {
+	if normalizeRetrievalMode(req.RetrievalMode) == modeDeep {
 		multiplier *= 2
 	}
 	fetchK := topK * multiplier
@@ -125,9 +140,20 @@ func (s *SearchService) retrieve(ctx context.Context, ds *model.Dataset, req *Se
 
 	results := make([]model.SearchResult, 0, topK)
 	perDoc := map[string]int{}
+	chunksByID := make(map[string]model.Chunk, len(chunks))
 	for _, c := range chunks {
+		chunksByID[c.ID] = c
+	}
+	// Iterate hits (Qdrant order = descending similarity), not chunks
+	// (store order): truncating to topK must keep the most similar
+	// candidates, whichever way the rows came back from the database.
+	for _, h := range hits {
 		if len(results) >= topK {
 			break
+		}
+		c, ok := chunksByID[h.ChunkID]
+		if !ok {
+			continue // orphaned hit; skip
 		}
 		score := scoreByID[c.ID]
 		doc, ok := docsByID[c.DocumentID]
@@ -263,6 +289,9 @@ type QARequest struct {
 type QAResponse struct {
 	Answer  string               `json:"answer"`
 	Context []model.SearchResult `json:"context"`
+	// SearchQuery is the query actually sent to retrieval; it differs
+	// from the user's question when multi-turn rewriting kicked in.
+	SearchQuery string               `json:"search_query"`
 }
 
 const qaSystemPrompt = `You are a precise question-answering assistant. Answer the user's question using ONLY the provided context. If the context does not contain the answer, say so. Cite source document titles when useful. Answer in the language of the question.`
@@ -295,9 +324,16 @@ func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string
 	// Multi-turn: rewrite the follow-up into a standalone retrieval query
 	// so embedding search sees pronoun-free, self-contained text. Rewrite
 	// failures degrade to the raw query rather than failing the request.
+	// A history whose only entry mirrors the current query (some clients
+	// echo it back) must not trigger a pointless rewrite.
+	chatHistory := req.ChatHistory
+	if len(chatHistory) == 1 && chatHistory[0].Role == "user" &&
+		strings.TrimSpace(chatHistory[0].Content) == strings.TrimSpace(req.Query) {
+		chatHistory = nil
+	}
 	searchQuery := req.Query
-	if len(req.ChatHistory) > 0 {
-		rewritten, err := rewriteQuery(ctx, chat, req.ChatHistory, req.Query)
+	if len(chatHistory) > 0 {
+		rewritten, err := rewriteQuery(ctx, chat, chatHistory, req.Query)
 		if err != nil {
 			s.deps.Logger.Warn("qa: query rewrite failed, using raw query",
 				"dataset_id", ds.ID, "err", err)
@@ -318,7 +354,7 @@ func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string
 		return nil, err
 	}
 
-	prompt := buildQAPrompt(req.Query, searchResp.Results, qaSystemPrompt, req.ChatHistory)
+	prompt := buildQAPrompt(req.Query, searchResp.Results, qaSystemPrompt, chatHistory)
 	var answer string
 	if onDelta != nil {
 		answer, err = chat.ChatStream(ctx, prompt, onDelta)
@@ -328,7 +364,7 @@ func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string
 	if err != nil {
 		return nil, model.Internal(err)
 	}
-	return &QAResponse{Answer: answer, Context: searchResp.Results}, nil
+	return &QAResponse{Answer: answer, Context: searchResp.Results, SearchQuery: searchQuery}, nil
 }
 
 // maxHistoryMessages caps how many conversation turns are kept for

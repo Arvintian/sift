@@ -2,7 +2,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'element-plus'
-import { Plus, Refresh, Delete, Edit, DataAnalysis, Document } from '@element-plus/icons-vue'
+import { Plus, Refresh, Delete, Edit, DataAnalysis } from '@element-plus/icons-vue'
 import {
   listDatasets, createDataset, updateDataset, deleteDataset,
   datasetStats, listModels,
@@ -164,9 +164,9 @@ onMounted(() => {
           <span class="text-muted">{{ new Date(row.created_at).toLocaleString() }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="290" fixed="right" class-name="nowrap-cell">
+      <el-table-column label="操作" width="240" fixed="right" class-name="nowrap-cell">
         <template #default="{ row }">
-          <el-button link type="primary" :icon="Document" @click="router.push(`/datasets/${row.id}/documents`)">文档</el-button>
+
           <el-button link type="primary" :icon="DataAnalysis" @click="showStats(row)">统计</el-button>
           <el-button link type="primary" :icon="Edit" @click="openEdit(row)">编辑</el-button>
           <el-button link type="danger" :icon="Delete" @click="remove(row)">删除</el-button>

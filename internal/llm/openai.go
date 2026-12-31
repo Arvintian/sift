@@ -144,10 +144,11 @@ func (p *openAIProvider) post(ctx context.Context, path string, body any, out an
 
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		httpResp, err := p.do(ctx, endpoint, payload, false)
+		httpResp, release, err := p.do(ctx, endpoint, payload, false)
 		if err == nil {
 			err = decodeJSON(httpResp, out)
 		}
+		release()
 		if err == nil {
 			return nil
 		}
@@ -175,8 +176,9 @@ func (p *openAIProvider) postStream(ctx context.Context, path string, body map[s
 	endpoint := normalizeBase(p.cfg.APIBase) + path
 
 	for attempt := 1; ; attempt++ {
-		httpResp, err := p.do(ctx, endpoint, payload, true)
+		httpResp, release, err := p.do(ctx, endpoint, payload, true)
 		if err != nil {
+			release()
 			if !retryable(err) || attempt == maxAttempts {
 				return "", err
 			}
@@ -187,6 +189,7 @@ func (p *openAIProvider) postStream(ctx context.Context, path string, body map[s
 		}
 		answer, serr := consumeSSE(httpResp.Body, delta)
 		httpResp.Body.Close()
+		release()
 		if serr != nil {
 			return "", serr
 		}
@@ -195,35 +198,41 @@ func (p *openAIProvider) postStream(ctx context.Context, path string, body map[s
 }
 
 // do executes one HTTP request. On success the caller owns the response
-// body and must close it. 429/5xx and network errors are retryable.
-func (p *openAIProvider) do(ctx context.Context, endpoint string, payload []byte, stream bool) (*http.Response, error) {
+// body and must close it, and must call the returned release function once
+// it is done reading the body: when a timeout is configured the request
+// context is derived here, and cancelling it early would abort a streaming
+// response mid-read. 429/5xx and network errors are retryable.
+func (p *openAIProvider) do(ctx context.Context, endpoint string, payload []byte, stream bool) (*http.Response, func(), error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, func() {}, err
 	}
 	p.setHeaders(req, stream)
 
 	c := p.client
+	release := func() {}
 	if p.timeout > 0 {
 		cctx, cancel := context.WithTimeout(ctx, p.timeout)
-		defer cancel()
+		release = cancel
 		req = req.WithContext(cctx)
 	}
 
 	httpResp, err := c.Do(req)
 	if err != nil {
-		return nil, &retryableError{err: fmt.Errorf("call %s: %w", endpoint, err)}
+		release()
+		return nil, func() {}, &retryableError{err: fmt.Errorf("call %s: %w", endpoint, err)}
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		respBody, _ := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
 		httpResp.Body.Close()
+		release()
 		err = fmt.Errorf("%s returned %d: %s", endpoint, httpResp.StatusCode, snippet(respBody))
 		if isRetryableStatus(httpResp.StatusCode) {
-			return nil, &retryableError{err: err}
+			return nil, func() {}, &retryableError{err: err}
 		}
-		return nil, err
+		return nil, func() {}, err
 	}
-	return httpResp, nil
+	return httpResp, release, nil
 }
 
 func (p *openAIProvider) setHeaders(req *http.Request, stream bool) {

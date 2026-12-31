@@ -13,8 +13,8 @@ const result = ref<SearchResponse | null>(null)
 const form = reactive({
   query: '',
   dataset_id: '' as string,
-  top_k: 5,
-  retrieval_mode: 'full',
+  top_k: 10,
+  retrieval_mode: 'standard',
   similarity_threshold: 0,
   tags: '' as string,
 })
@@ -22,6 +22,11 @@ const form = reactive({
 async function loadDatasets() {
   try {
     datasets.value = await listDatasets()
+    // backend /search requires an explicit dataset_id; preselect the first
+    // dataset so an empty selection cannot fail the request.
+    if (!form.dataset_id && datasets.value.length) {
+      form.dataset_id = datasets.value[0].id
+    }
   } catch (e) {
     ElMessage.error(apiError(e).message)
   }
@@ -53,6 +58,8 @@ async function doSearch() {
   }
 }
 
+onMounted(loadDatasets)
+
 function highlight(content: string, highlights?: string[]): string {
   // Return content with <mark> around highlight spans (server-provided).
   if (!highlights?.length) return content
@@ -69,7 +76,7 @@ function highlight(content: string, highlights?: string[]): string {
 
 <template>
   <div class="page">
-    <div class="page-header"><h2>检索测试</h2></div>
+    <div class="page-header"><h2>检索</h2></div>
 
     <el-card style="margin-bottom: 16px">
       <el-form :model="form" label-width="110px">
@@ -95,8 +102,8 @@ function highlight(content: string, highlights?: string[]): string {
           <el-col :span="8">
             <el-form-item label="检索模式">
               <el-select v-model="form.retrieval_mode" style="width: 100%">
-                <el-option label="full(向量+全文)" value="full" />
-                <el-option label="smart(智能混合)" value="smart" />
+                <el-option label="标准(向量召回)" value="standard" />
+                <el-option label="深度(扩大候选池)" value="deep" />
               </el-select>
             </el-form-item>
           </el-col>

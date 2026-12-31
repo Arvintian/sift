@@ -115,6 +115,8 @@ func (s *Server) registerRoutes(engine *gin.Engine) {
 		v1.GET("/datasets/:id/documents", h.listDocuments)
 		v1.POST("/datasets/:id/documents/batch-delete", h.batchDeleteDocuments)
 		v1.GET("/datasets/:id/documents/:docId", h.getDocument)
+		v1.GET("/datasets/:id/documents/:docId/chunks", h.listDocumentChunks)
+		v1.GET("/datasets/:id/documents/:docId/raw", h.getDocumentRaw)
 		v1.PATCH("/datasets/:id/documents/:docId", h.updateDocument)
 		v1.DELETE("/datasets/:id/documents/:docId", h.deleteDocument)
 		v1.POST("/datasets/:id/documents/:docId/reindex", h.reindexDocument)

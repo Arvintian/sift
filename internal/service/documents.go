@@ -209,6 +209,31 @@ func (s *DocumentService) Get(ctx context.Context, datasetID, docID string) (*mo
 	return doc, nil
 }
 
+// Chunks returns the indexed chunks of a document, ordered by sequence.
+func (s *DocumentService) Chunks(ctx context.Context, datasetID, docID string) ([]model.Chunk, error) {
+	if _, err := s.Get(ctx, datasetID, docID); err != nil {
+		return nil, err
+	}
+	chunks, err := s.deps.Store.ListChunksByDocument(ctx, datasetID, docID)
+	if err != nil {
+		return nil, model.Internal(err)
+	}
+	return chunks, nil
+}
+
+// Raw returns the original stored bytes of a document.
+func (s *DocumentService) Raw(ctx context.Context, datasetID, docID string) ([]byte, *model.Document, error) {
+	doc, err := s.Get(ctx, datasetID, docID)
+	if err != nil {
+		return nil, nil, err
+	}
+	content, err := s.deps.Objects.Get(doc.FilePath)
+	if err != nil {
+		return nil, nil, model.NotFound("original file is missing from storage")
+	}
+	return content, doc, nil
+}
+
 // UpdateDocRequest patches metadata/tags of a document.
 type UpdateDocRequest struct {
 	Metadata map[string]any

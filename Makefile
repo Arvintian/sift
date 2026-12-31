@@ -54,9 +54,9 @@ lint: vet
 test:
 	go test ./...
 
-## clean: remove build artifacts and local data
+## clean: remove build artifacts (local data/ is kept intentionally)
 clean:
-	rm -rf $(BUILD_DIR) data
+	rm -rf $(BUILD_DIR)
 
 ## docker: build a container image
 docker:

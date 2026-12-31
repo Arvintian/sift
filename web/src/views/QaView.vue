@@ -4,6 +4,7 @@ import { ElMessage } from 'element-plus'
 import { Promotion, Delete, Document } from '@element-plus/icons-vue'
 import { askStream, listDatasets } from '../api'
 import { apiError } from '../api/client'
+import { renderMarkdown } from '../utils/markdown'
 import type { Dataset, ChatMessage, SearchResult } from '../api/types'
 
 interface UiMessage {
@@ -12,6 +13,10 @@ interface UiMessage {
   context?: SearchResult[]
   streaming?: boolean
   error?: boolean
+  // The query actually sent to retrieval (may be rewritten from the
+  // user's question in multi-turn conversations).
+  searchQuery?: string
+  queryRewritten?: boolean
 }
 
 const datasets = ref<Dataset[]>([])
@@ -22,8 +27,8 @@ let abort: AbortController | null = null
 
 const settings = reactive({
   dataset_id: '' as string,
-  top_k: 5,
-  retrieval_mode: 'full',
+  top_k: 10,
+  retrieval_mode: 'standard',
   similarity_threshold: 0,
   use_history: true,
 })
@@ -34,6 +39,11 @@ const ctxItems = ref<SearchResult[]>([])
 async function loadDatasets() {
   try {
     datasets.value = await listDatasets()
+    // backend /qa requires an explicit dataset_id; preselect the first
+    // dataset so an empty selection cannot fail the request.
+    if (!settings.dataset_id && datasets.value.length) {
+      settings.dataset_id = datasets.value[0].id
+    }
   } catch (e) {
     ElMessage.error(apiError(e).message)
   }
@@ -48,21 +58,26 @@ async function send() {
   const q = input.value.trim()
   if (!q || sending.value) return
   input.value = ''
+  // Build history BEFORE pushing the current question: including it would
+  // make even the first turn send chat_history, triggering a pointless
+  // backend query rewrite.
+  const history: ChatMessage[] = settings.use_history
+    ? messages.value
+        .filter((m) => !m.error)
+        .map((m) => ({ role: m.role, content: m.content }))
+    : []
   messages.value.push({ role: 'user', content: q })
-  const assistant: UiMessage = { role: 'assistant', content: '', streaming: true }
+  // Must be reactive: streaming deltas mutate this object field by field,
+  // and only proxy-trapped writes trigger re-renders. Pushing a plain
+  // object would make the answer appear all at once when some other
+  // reactive state (e.g. sending) happens to change.
+  const assistant = reactive<UiMessage>({ role: 'assistant', content: '', streaming: true })
   messages.value.push(assistant)
   await scrollBottom()
 
   sending.value = true
   abort = new AbortController()
   try {
-    const history: ChatMessage[] = settings.use_history
-      ? messages.value
-          .slice(0, -1) // exclude the streaming placeholder
-          .filter((m) => !m.error)
-          .map((m) => ({ role: m.role, content: m.content }))
-      : []
-
     const final = await askStream(
       {
         query: q,
@@ -80,6 +95,8 @@ async function send() {
     )
     assistant.content = final.answer || assistant.content
     assistant.context = final.context
+    assistant.searchQuery = final.search_query || undefined
+    assistant.queryRewritten = !!final.search_query && final.search_query !== q
   } catch (e) {
     if ((e as Error).name === 'AbortError') {
       assistant.content += ' (已停止生成)'
@@ -129,12 +146,20 @@ onMounted(loadDatasets)
           :class="m.role"
         >
           <div class="bubble" :class="{ error: m.error }">
-            <span style="white-space: pre-wrap">{{ m.content }}</span>
+            <!-- Render markdown only once streaming finished; mid-stream
+                 partial markdown would flicker between renders. -->
+            <span
+              v-if="m.role === 'assistant' && !m.streaming && !m.error && m.content"
+              class="markdown-body"
+              v-html="renderMarkdown(m.content)"
+            />
+            <span v-else style="white-space: pre-wrap">{{ m.content }}</span>
             <span v-if="m.streaming && !m.content" class="text-muted">思考中…</span>
             <span v-if="m.streaming" class="cursor">▍</span>
           </div>
-          <div v-if="m.context?.length" class="refs">
+          <div v-if="m.searchQuery || m.context?.length" class="refs">
             <el-tag
+              v-if="m.context?.length"
               size="small"
               type="info"
               style="cursor: pointer"
@@ -143,6 +168,8 @@ onMounted(loadDatasets)
               <el-icon><Document /></el-icon>
               {{ m.context.length }} 条引用
             </el-tag>
+            <el-tag v-if="m.queryRewritten" size="small" type="warning">已改写</el-tag>
+            <span v-if="m.searchQuery" class="search-query">检索: {{ m.searchQuery }}</span>
           </div>
         </div>
       </div>
@@ -179,8 +206,8 @@ onMounted(loadDatasets)
         </el-form-item>
         <el-form-item label="检索模式">
           <el-select v-model="settings.retrieval_mode" style="width: 100%">
-            <el-option label="full(向量+全文)" value="full" />
-            <el-option label="smart(智能混合)" value="smart" />
+            <el-option label="标准(向量召回)" value="standard" />
+            <el-option label="深度(扩大候选池)" value="deep" />
           </el-select>
         </el-form-item>
         <el-form-item label="Top K">
@@ -265,7 +292,17 @@ onMounted(loadDatasets)
   50% { opacity: 0; }
 }
 .refs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
   margin-top: 6px;
+}
+
+.search-query {
+  font-size: 12px;
+  color: #909399;
+  word-break: break-all;
 }
 .qa-input {
   border-top: 1px solid #e4e7ed;

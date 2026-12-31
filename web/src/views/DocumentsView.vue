@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Upload, Delete, Refresh, Edit, RefreshRight } from '@element-plus/icons-vue'
+import { Upload, Delete, Refresh, Edit, RefreshRight, Document as DocumentIcon } from '@element-plus/icons-vue'
 import {
   listDocuments, uploadDocument, updateDocument, deleteDocument,
-  batchDeleteDocuments, reindexDocument, getDataset,
+  batchDeleteDocuments, reindexDocument, getDataset, listDocumentChunks,
+  getDocumentRaw,
 } from '../api'
 import { apiError } from '../api/client'
-import type { Document } from '../api/types'
+import { renderMarkdown } from '../utils/markdown'
+import type { Document, Chunk } from '../api/types'
 
 const props = defineProps<{ id: string }>()
 
@@ -27,6 +29,12 @@ const editDoc = ref<Document | null>(null)
 const editTags = ref('')
 const editMetadata = ref('')
 const saving = ref(false)
+
+// chunks drawer
+const chunksVisible = ref(false)
+const chunksLoading = ref(false)
+const chunks = ref<Chunk[]>([])
+const chunkDoc = ref<Document | null>(null)
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -66,6 +74,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   if (pollTimer) clearTimeout(pollTimer)
   document.removeEventListener('visibilitychange', onVisibility)
+  revokePreviewUrl()
 })
 function onVisibility() {
   if (!document.hidden && hasUnfinished.value) load()
@@ -137,6 +146,75 @@ async function saveEdit() {
     ElMessage.error(apiError(e).message)
   } finally {
     saving.value = false
+  }
+}
+
+async function openChunks(doc: Document) {
+  chunkDoc.value = doc
+  chunks.value = []
+  chunksVisible.value = true
+  chunksLoading.value = true
+  try {
+    const res = await listDocumentChunks(props.id, doc.id)
+    chunks.value = res.chunks ?? []
+  } catch (e) {
+    ElMessage.error(apiError(e).message)
+  } finally {
+    chunksLoading.value = false
+  }
+}
+
+// Extensions treated as text and decoded as UTF-8 for in-app preview;
+// anything else (pdf, images, ...) is previewed via an object URL.
+const TEXT_EXTS = new Set([
+  'md', 'markdown', 'txt', 'log', 'json', 'csv', 'tsv', 'xml', 'yaml', 'yml',
+  'ini', 'conf', 'ts', 'tsx', 'js', 'go', 'py', 'java', 'sh', 'sql',
+  'html', 'htm', 'css', 'scss',
+])
+
+const previewVisible = ref(false)
+const previewLoading = ref(false)
+const previewTitle = ref('')
+const previewText = ref('')
+const previewUrl = ref('')
+const previewIsText = ref(false)
+const previewIsMarkdown = ref(false)
+
+const previewHtml = computed(() =>
+  previewIsMarkdown.value ? renderMarkdown(previewText.value) : '',
+)
+
+function revokePreviewUrl() {
+  if (previewUrl.value) {
+    URL.revokeObjectURL(previewUrl.value)
+    previewUrl.value = ''
+  }
+}
+
+async function openRaw(doc: Document) {
+  previewTitle.value = doc.title || doc.filename
+  previewText.value = ''
+  previewIsText.value = false
+  previewIsMarkdown.value = false
+  revokePreviewUrl()
+  previewVisible.value = true
+  previewLoading.value = true
+  try {
+    const blob = await getDocumentRaw(props.id, doc.id)
+    const ext = (doc.filename.split('.').pop() ?? '').toLowerCase()
+    if (TEXT_EXTS.has(ext)) {
+      previewIsText.value = true
+      previewIsMarkdown.value = ext === 'md' || ext === 'markdown'
+      // Explicit UTF-8 decode: blob.text() ignores any encoding hints,
+      // so no browser charset guessing / mojibake.
+      previewText.value = await blob.text()
+    } else {
+      previewUrl.value = URL.createObjectURL(blob)
+    }
+  } catch (e) {
+    ElMessage.error(apiError(e).message)
+  } finally {
+    previewLoading.value = false
   }
 }
 
@@ -234,7 +312,7 @@ watch(page, load)
       <el-table-column type="selection" width="40" />
       <el-table-column label="标题 / 文件名" min-width="200">
         <template #default="{ row }">
-          <div>{{ row.title || row.filename }}</div>
+          <div class="doc-title" @click="openChunks(row)">{{ row.title || row.filename }}</div>
           <div class="text-muted">{{ row.filename }}</div>
         </template>
       </el-table-column>
@@ -265,11 +343,14 @@ watch(page, load)
           <span class="text-muted">{{ new Date(row.created_at).toLocaleString() }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="200" fixed="right">
+      <el-table-column label="操作" width="280" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" :icon="Edit" @click="openEdit(row)">编辑</el-button>
-          <el-button link type="primary" :icon="RefreshRight" @click="reindex(row)">重建</el-button>
-          <el-button link type="danger" :icon="Delete" @click="removeOne(row)">删除</el-button>
+          <div class="op-cell">
+            <el-button link type="primary" :icon="DocumentIcon" @click="openRaw(row)">原文</el-button>
+            <el-button link type="primary" :icon="Edit" @click="openEdit(row)">编辑</el-button>
+            <el-button link type="primary" :icon="RefreshRight" @click="reindex(row)">重建</el-button>
+            <el-button link type="danger" :icon="Delete" @click="removeOne(row)">删除</el-button>
+          </div>
         </template>
       </el-table-column>
       <template #empty>
@@ -308,6 +389,47 @@ watch(page, load)
         <el-button @click="editVisible = false">取消</el-button>
         <el-button type="primary" :loading="saving" @click="saveEdit">保存</el-button>
       </template>
+    </el-dialog>
+
+    <!-- chunks drawer -->
+    <el-drawer
+      v-model="chunksVisible"
+      :title="`Chunks — ${chunkDoc?.title || chunkDoc?.filename || ''}`"
+      size="560px"
+    >
+      <div v-loading="chunksLoading">
+        <el-empty
+          v-if="!chunksLoading && !chunks.length"
+          description="该文档暂无 chunk(可能尚未完成索引)"
+        />
+        <div v-for="c in chunks" :key="c.id" class="chunk-item">
+          <div class="chunk-head">
+            <el-tag size="small" type="info">#{{ c.seq }}</el-tag>
+            <span v-if="c.section_title" class="chunk-section">{{ c.section_title }}</span>
+          </div>
+          <div class="chunk-content">{{ c.content }}</div>
+        </div>
+      </div>
+    </el-drawer>
+
+    <!-- raw document preview dialog -->
+    <el-dialog
+      v-model="previewVisible"
+      :title="`原文预览 — ${previewTitle}`"
+      width="70%"
+      top="5vh"
+      @closed="revokePreviewUrl"
+    >
+      <div v-loading="previewLoading" class="preview-body">
+        <div v-if="previewIsMarkdown" class="markdown-body" v-html="previewHtml" />
+        <pre v-else-if="previewIsText" class="preview-text">{{ previewText }}</pre>
+        <iframe
+          v-else-if="previewUrl"
+          :src="previewUrl"
+          class="preview-frame"
+          title="原文预览"
+        />
+      </div>
     </el-dialog>
   </div>
 </template>

@@ -58,7 +58,7 @@ const activeMenu = computed(() => {
         </el-menu-item>
         <el-menu-item index="/search">
           <el-icon><Search /></el-icon>
-          <span>检索测试</span>
+          <span>检索</span>
         </el-menu-item>
         <el-menu-item index="/qa">
           <el-icon><ChatDotRound /></el-icon>

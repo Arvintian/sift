@@ -3,7 +3,9 @@ package server
 import (
 	"encoding/json"
 	"io"
+	"mime"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 
@@ -92,6 +94,64 @@ func (h *handlers) getDocument(c *gin.Context) {
 		return
 	}
 	writeJSON(c, http.StatusOK, doc)
+}
+
+func (h *handlers) getDocumentRaw(c *gin.Context) {
+	content, doc, err := h.services.Documents.Raw(c.Request.Context(), c.Param("id"), c.Param("docId"))
+	if err != nil {
+		writeError(c, h.logger, err)
+		return
+	}
+	c.Data(http.StatusOK, contentTypeForName(doc.Filename), content)
+}
+
+// extraContentTypes covers extensions Go's mime table lacks (notably .md);
+// all entries are text and get an explicit utf-8 charset.
+var extraContentTypes = map[string]string{
+	".md":       "text/markdown; charset=utf-8",
+	".markdown": "text/markdown; charset=utf-8",
+	".mmd":      "text/plain; charset=utf-8",
+	".yaml":     "text/yaml; charset=utf-8",
+	".yml":      "text/yaml; charset=utf-8",
+	".tsx":      "text/plain; charset=utf-8",
+	".ts":       "text/plain; charset=utf-8",
+	".go":       "text/plain; charset=utf-8",
+	".py":       "text/plain; charset=utf-8",
+	".java":     "text/plain; charset=utf-8",
+	".sh":       "text/plain; charset=utf-8",
+	".ini":      "text/plain; charset=utf-8",
+	".conf":     "text/plain; charset=utf-8",
+}
+
+// contentTypeForName guesses a displayable content type from the filename
+// extension; text types get an explicit utf-8 charset so browsers render
+// Chinese markdown/plain text correctly.
+func contentTypeForName(name string) string {
+	ext := strings.ToLower(path.Ext(name))
+	if ct, ok := extraContentTypes[ext]; ok {
+		return ct
+	}
+	ct := mime.TypeByExtension(ext)
+	if ct == "" {
+		return "application/octet-stream"
+	}
+	switch {
+	case strings.HasPrefix(ct, "text/"):
+		return ct + "; charset=utf-8"
+	case ct == "application/json", ct == "application/xml",
+		ct == "application/javascript", ct == "application/x-yaml":
+		return ct + "; charset=utf-8"
+	}
+	return ct
+}
+
+func (h *handlers) listDocumentChunks(c *gin.Context) {
+	chunks, err := h.services.Documents.Chunks(c.Request.Context(), c.Param("id"), c.Param("docId"))
+	if err != nil {
+		writeError(c, h.logger, err)
+		return
+	}
+	writeJSON(c, http.StatusOK, map[string]any{"chunks": chunks, "total": len(chunks)})
 }
 
 type updateDocumentReq struct {

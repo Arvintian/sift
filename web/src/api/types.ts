@@ -94,6 +94,21 @@ export interface DocumentList {
   page_size: number
 }
 
+export interface Chunk {
+  id: string
+  document_id: string
+  dataset_id: string
+  section_title: string
+  content: string
+  seq: number
+  metadata?: Record<string, unknown> | null
+}
+
+export interface ChunkList {
+  chunks: Chunk[]
+  total: number
+}
+
 export interface UploadResult {
   document_id: string
   status: string
@@ -140,6 +155,9 @@ export interface SearchResponse {
 export interface QAResponse {
   answer: string
   context: SearchResult[]
+  // The query actually used for retrieval; differs from the question
+  // when multi-turn query rewriting kicked in.
+  search_query?: string
 }
 
 export interface CheckResult {
