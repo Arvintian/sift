@@ -22,6 +22,7 @@ type Config struct {
 	Embedding EmbeddingConfig
 	Vector    VectorConfig
 	LLM       LLMConfig
+	QA        QAConfig
 	Log       LogConfig
 }
 
@@ -121,6 +122,13 @@ type LogConfig struct {
 	Level string
 }
 
+// QAConfig question-answering prompt overrides. Empty values fall back to
+// the built-in defaults in the service layer.
+type QAConfig struct {
+	SystemPrompt  string // system prompt for the answer-generation call
+	RewritePrompt string // system prompt for multi-turn query rewriting
+}
+
 // Load reads and parses the configuration file at path.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
@@ -142,6 +150,7 @@ func Load(path string) (*Config, error) {
 	applyEmbedding(cfg, section(m, "embedding"))
 	applyVector(cfg, section(m, "vector"))
 	applyLLM(cfg, section(m, "llm"))
+	applyQA(cfg, section(m, "qa"))
 	applyLog(cfg, section(m, "log"))
 	return cfg, nil
 }
@@ -174,6 +183,7 @@ func Default() *Config {
 			MaxTopK: 50, SearchMultiplier: 4,
 		},
 		LLM: LLMConfig{Timeout: 120 * time.Second, MaxRetries: 2},
+		QA:  QAConfig{}, // empty prompts → built-in defaults in the service layer
 		Log: LogConfig{Level: "info"},
 	}
 }
@@ -281,6 +291,14 @@ func applyLLM(c *Config, s map[string]any) {
 	}
 	c.LLM.Timeout = getDuration(s, "timeout", c.LLM.Timeout)
 	c.LLM.MaxRetries = getInt(s, "max_retries", c.LLM.MaxRetries)
+}
+
+func applyQA(c *Config, s map[string]any) {
+	if s == nil {
+		return
+	}
+	c.QA.SystemPrompt = getString(s, "system_prompt", c.QA.SystemPrompt)
+	c.QA.RewritePrompt = getString(s, "rewrite_prompt", c.QA.RewritePrompt)
 }
 
 func applyLog(c *Config, s map[string]any) {

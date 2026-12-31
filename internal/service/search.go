@@ -312,6 +312,24 @@ type QAResponse struct {
 
 const qaSystemPrompt = `You are a precise question-answering assistant. Answer the user's question using ONLY the provided context. If the context does not contain the answer, say so. Cite source document titles when useful. Answer in the language of the question.`
 
+// qaPrompt returns the configured answer system prompt, falling back to the
+// built-in default when the config leaves it empty.
+func (s *QAService) qaPrompt() string {
+	if p := strings.TrimSpace(s.deps.QA.SystemPrompt); p != "" {
+		return p
+	}
+	return qaSystemPrompt
+}
+
+// rewritePrompt returns the configured rewrite system prompt, falling back
+// to the built-in default when the config leaves it empty.
+func (s *QAService) rewritePrompt() string {
+	if p := strings.TrimSpace(s.deps.QA.RewritePrompt); p != "" {
+		return p
+	}
+	return rewriteSystemPrompt
+}
+
 // Ask retrieves context then generates an answer.
 func (s *QAService) Ask(ctx context.Context, req *QARequest) (*QAResponse, error) {
 	return s.ask(ctx, req, nil, nil)
@@ -350,7 +368,7 @@ func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string
 	}
 	searchQuery := req.Query
 	if len(chatHistory) > 0 {
-		rewritten, err := rewriteQuery(ctx, chat, chatHistory, req.Query, rewriteExtra(chatModel))
+		rewritten, err := rewriteQuery(ctx, chat, s.rewritePrompt(), chatHistory, req.Query, rewriteExtra(chatModel))
 		if err != nil {
 			s.deps.Logger.Warn("qa: query rewrite failed, using raw query",
 				"dataset_id", ds.ID, "err", err)
@@ -371,7 +389,7 @@ func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string
 		return nil, err
 	}
 
-	prompt := buildQAPrompt(req.Query, searchResp.Results, qaSystemPrompt, chatHistory)
+	prompt := buildQAPrompt(req.Query, searchResp.Results, s.qaPrompt(), chatHistory)
 	var result *llm.ChatResult
 	if onDelta != nil || onReasoning != nil {
 		result, err = chat.ChatStream(ctx, prompt, onDelta, onReasoning)
@@ -446,8 +464,8 @@ func rewriteExtra(m *model.AIModel) map[string]any {
 
 // rewriteQuery asks the chat model to turn a follow-up question into a
 // standalone retrieval query using the conversation history.
-func rewriteQuery(ctx context.Context, chat llm.ChatModel, history []model.ChatMessage, query string, extra map[string]any) (string, error) {
-	msgs := []model.ChatMessage{{Role: "system", Content: rewriteSystemPrompt}}
+func rewriteQuery(ctx context.Context, chat llm.ChatModel, systemPrompt string, history []model.ChatMessage, query string, extra map[string]any) (string, error) {
+	msgs := []model.ChatMessage{{Role: "system", Content: systemPrompt}}
 	msgs = append(msgs, capHistory(sanitizeHistory(history))...)
 	msgs = append(msgs, model.ChatMessage{Role: "user", Content: query})
 

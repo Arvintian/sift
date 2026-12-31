@@ -35,6 +35,14 @@ type Deps struct {
 	Logger           *slog.Logger
 	MaxTopK          int
 	SearchMultiplier int
+	QA               QAServiceConfig
+}
+
+// QAServiceConfig QA prompt overrides. Empty values mean "use the default
+// defined in the service layer".
+type QAServiceConfig struct {
+	SystemPrompt  string
+	RewritePrompt string
 }
 
 // New builds all services from shared dependencies.

@@ -70,6 +70,10 @@ pipeline:
   queue_size: 500
   num_workers: 8
 
+qa:
+  system_prompt: custom answer prompt
+  rewrite_prompt: custom rewrite prompt
+
 log:
   level: warn
 `
@@ -115,8 +119,30 @@ log:
 	if cfg.Pipeline.QueueSize != 500 || cfg.Pipeline.NumWorkers != 8 {
 		t.Errorf("pipeline: %+v", cfg.Pipeline)
 	}
+	if cfg.QA.SystemPrompt != "custom answer prompt" || cfg.QA.RewritePrompt != "custom rewrite prompt" {
+		t.Errorf("qa prompts: %+v", cfg.QA)
+	}
 	if cfg.Log.Level != "warn" {
 		t.Errorf("log level: %q", cfg.Log.Level)
+	}
+}
+
+func TestQAPromptsDefaultToEmpty(t *testing.T) {
+	cfg := Default()
+	if cfg.QA.SystemPrompt != "" || cfg.QA.RewritePrompt != "" {
+		t.Errorf("qa prompts must default to empty (code defaults win): %+v", cfg.QA)
+	}
+	yaml := "qa:\n  system_prompt: only answer\n"
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.QA.SystemPrompt != "only answer" || cfg.QA.RewritePrompt != "" {
+		t.Errorf("partial qa config: %+v", cfg.QA)
 	}
 }
 

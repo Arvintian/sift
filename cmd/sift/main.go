@@ -85,6 +85,10 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		Logger:           logger,
 		MaxTopK:          cfg.Vector.MaxTopK,
 		SearchMultiplier: cfg.Vector.SearchMultiplier,
+		QA: service.QAServiceConfig{
+			SystemPrompt:  cfg.QA.SystemPrompt,
+			RewritePrompt: cfg.QA.RewritePrompt,
+		},
 	})
 	srv := server.New(cfg, services, logger)
 

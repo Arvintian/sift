@@ -53,5 +53,11 @@ llm:
   timeout: 120s
   max_retries: 2
 
+qa:
+  # Prompt overrides for the QA pipeline. Empty (or omitted) values fall
+  # back to the built-in defaults in the code.
+  # system_prompt: "You are a precise question-answering assistant. Answer the user's question using ONLY the provided context. If the context does not contain the answer, say so. Cite source document titles when useful. Answer in the language of the question."
+  # rewrite_prompt: "You are a query rewriter for a retrieval system. Given the conversation history, rewrite the user's latest message into a standalone search query that makes sense without the conversation (resolve pronouns and references). Output ONLY the rewritten query, nothing else."
+
 log:
   level: info              # debug | info | warn | error
