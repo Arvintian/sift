@@ -396,15 +396,52 @@ const maxHistoryMessages = 20
 
 const rewriteSystemPrompt = `You are a query rewriter for a retrieval system. Given the conversation history, rewrite the user's latest message into a standalone search query that makes sense without the conversation (resolve pronouns and references). Output ONLY the rewritten query, nothing else.`
 
-// rewriteExtra decides the thinking mode of the query-rewrite call. It is
-// driven solely by RewriteThinking: set means send that value, unset
-// means send nothing and let the provider default apply. Independent of
-// EnableThinking, which governs regular calls.
+// Token caps for the rewrite completion when the model defines no
+// max_tokens of its own. Reasoning tokens count against max_tokens on
+// most providers, so the thinking-possible budget leaves headroom for
+// a short thinking trace plus the query itself.
+const (
+	maxRewriteTokens         = 256  // thinking definitely off
+	maxRewriteThinkingTokens = 1024 // thinking may be on
+)
+
+// maxRewriteQueryRunes bounds the rewritten query used for retrieval;
+// overly long "queries" dilute the embedding and degrade recall.
+const maxRewriteQueryRunes = 500
+
+// rewriteExtra builds per-call overrides for the query-rewrite call:
+//
+//   - thinking mode is driven solely by RewriteThinking: set means send
+//     that value, unset means send nothing and let the provider default
+//     apply. Independent of EnableThinking, which governs regular calls.
+//   - a token cap is added unless the model defines its own max_tokens,
+//     so a chatty model cannot produce a novel instead of a query. The
+//     cap depends on whether thinking is definitely off: reasoning tokens
+//     share the completion budget, so a thinking-enabled rewrite gets a
+//     larger one.
 func rewriteExtra(m *model.AIModel) map[string]any {
-	if m != nil && m.Config.RewriteThinking != nil {
-		return map[string]any{"enable_thinking": *m.Config.RewriteThinking}
+	extra := map[string]any{}
+	thinkingOff := false
+	if m != nil {
+		switch {
+		case m.Config.RewriteThinking != nil:
+			extra["enable_thinking"] = *m.Config.RewriteThinking
+			thinkingOff = !*m.Config.RewriteThinking
+		case m.Config.EnableThinking != nil:
+			// Not sent (rewrite must not override it), but it tells us
+			// whether the inherited mode can think.
+			thinkingOff = !*m.Config.EnableThinking
+		}
+		if m.Config.MaxTokens != nil {
+			return extra // model's own cap wins
+		}
 	}
-	return nil
+	if thinkingOff {
+		extra["max_tokens"] = maxRewriteTokens
+	} else {
+		extra["max_tokens"] = maxRewriteThinkingTokens
+	}
+	return extra
 }
 
 // rewriteQuery asks the chat model to turn a follow-up question into a
@@ -418,11 +455,44 @@ func rewriteQuery(ctx context.Context, chat llm.ChatModel, history []model.ChatM
 	if err != nil {
 		return "", err
 	}
-	out := strings.TrimSpace(res.Content)
+	out := sanitizeRewrite(res.Content)
 	if out == "" {
 		return "", fmt.Errorf("rewriter returned an empty query")
 	}
 	return out, nil
+}
+
+// sanitizeRewrite normalizes a raw rewrite completion: strips surrounding
+// quotes models like to add, drops a leading label some models emit
+// ("Rewritten query: ..."), and hard-caps the length so an over-long
+// completion can never poison the retrieval embedding.
+func sanitizeRewrite(raw string) string {
+	out := strings.TrimSpace(raw)
+	// Single-line rewrites only: a multiline completion means the model
+	// went off-script; its first line is the closest thing to a query.
+	if i := strings.IndexAny(out, "\r\n"); i >= 0 {
+		out = strings.TrimSpace(out[:i])
+	}
+	out = strings.Trim(out, "\"'“”‘’`「」")
+	for _, label := range []string{"Rewritten query:", "查询:", "改写后的查询:"} {
+		if rest, ok := cutFoldPrefix(out, label); ok {
+			out = rest
+			break
+		}
+	}
+	if r := []rune(out); len(r) > maxRewriteQueryRunes {
+		out = string(r[:maxRewriteQueryRunes])
+	}
+	return strings.TrimSpace(out)
+}
+
+// cutFoldPrefix removes a case-insensitive prefix, returning false when
+// the string does not carry it.
+func cutFoldPrefix(s, prefix string) (string, bool) {
+	if len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+		return strings.TrimSpace(s[len(prefix):]), true
+	}
+	return "", false
 }
 
 // sanitizeHistory keeps only non-empty user/assistant turns. It does not

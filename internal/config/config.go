@@ -90,7 +90,6 @@ type PipelineConfig struct {
 // EmbeddingConfig embedding settings.
 type EmbeddingConfig struct {
 	BatchSize int
-	Dimension int
 }
 
 // VectorConfig vector database settings. Each driver has its own
@@ -107,6 +106,7 @@ type QdrantVectorConfig struct {
 	Endpoint   string // gRPC address, host:port
 	APIKey     string
 	Collection string
+	Dimension  int // vector size used when creating a missing collection (default 256)
 	PoolSize   int // gRPC connection pool size (default 1)
 }
 
@@ -165,10 +165,12 @@ func Default() *Config {
 			Local:  LocalObjectConfig{Dir: "data/objects"},
 		},
 		Pipeline:  PipelineConfig{QueueSize: 1000, NumWorkers: 4},
-		Embedding: EmbeddingConfig{BatchSize: 10, Dimension: 256},
+		Embedding: EmbeddingConfig{BatchSize: 10},
 		Vector: VectorConfig{
-			Driver:  "qdrant",
-			Qdrant:  QdrantVectorConfig{Endpoint: "127.0.0.1:6334", Collection: "sift_chunks"},
+			Driver: "qdrant",
+			Qdrant: QdrantVectorConfig{
+				Endpoint: "127.0.0.1:6334", Collection: "sift_chunks", Dimension: 256,
+			},
 			MaxTopK: 50, SearchMultiplier: 4,
 		},
 		LLM: LLMConfig{Timeout: 120 * time.Second, MaxRetries: 2},
@@ -255,7 +257,6 @@ func applyEmbedding(c *Config, s map[string]any) {
 		return
 	}
 	c.Embedding.BatchSize = getInt(s, "batch_size", c.Embedding.BatchSize)
-	c.Embedding.Dimension = getInt(s, "dimension", c.Embedding.Dimension)
 }
 
 func applyVector(c *Config, s map[string]any) {
@@ -267,6 +268,7 @@ func applyVector(c *Config, s map[string]any) {
 		c.Vector.Qdrant.Endpoint = getString(q, "endpoint", c.Vector.Qdrant.Endpoint)
 		c.Vector.Qdrant.APIKey = getString(q, "api_key", c.Vector.Qdrant.APIKey)
 		c.Vector.Qdrant.Collection = getString(q, "collection", c.Vector.Qdrant.Collection)
+		c.Vector.Qdrant.Dimension = getInt(q, "dimension", c.Vector.Qdrant.Dimension)
 		c.Vector.Qdrant.PoolSize = getInt(q, "pool_size", c.Vector.Qdrant.PoolSize)
 	}
 	c.Vector.MaxTopK = getInt(s, "max_top_k", c.Vector.MaxTopK)

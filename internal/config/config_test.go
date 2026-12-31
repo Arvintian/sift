@@ -21,8 +21,8 @@ func TestDefault(t *testing.T) {
 	if cfg.Vector.Driver != "qdrant" || cfg.Vector.Qdrant.Endpoint != "127.0.0.1:6334" {
 		t.Errorf("unexpected vector defaults: %+v", cfg.Vector)
 	}
-	if cfg.Embedding.Dimension != 256 || cfg.Vector.MaxTopK != 50 {
-		t.Errorf("unexpected numeric defaults: %+v %+v", cfg.Embedding, cfg.Vector)
+	if cfg.Vector.Qdrant.Dimension != 256 || cfg.Vector.MaxTopK != 50 {
+		t.Errorf("unexpected numeric defaults: %+v %+v", cfg.Vector.Qdrant, cfg.Vector)
 	}
 }
 
@@ -62,6 +62,7 @@ vector:
     endpoint: qdrant:6334
     api_key: vk
     collection: chunks
+    dimension: 1536
   max_top_k: 100
   search_multiplier: 8
 
@@ -104,7 +105,8 @@ log:
 		t.Errorf("object local.dir not parsed: %q", cfg.Object.Local.Dir)
 	}
 	if cfg.Vector.Driver != "qdrant" || cfg.Vector.Qdrant.Endpoint != "qdrant:6334" ||
-		cfg.Vector.Qdrant.APIKey != "vk" || cfg.Vector.Qdrant.Collection != "chunks" {
+		cfg.Vector.Qdrant.APIKey != "vk" || cfg.Vector.Qdrant.Collection != "chunks" ||
+		cfg.Vector.Qdrant.Dimension != 1536 {
 		t.Errorf("vector qdrant: %+v", cfg.Vector.Qdrant)
 	}
 	if cfg.Vector.MaxTopK != 100 || cfg.Vector.SearchMultiplier != 8 {
@@ -133,7 +135,7 @@ func TestLoadPartialKeepsDefaults(t *testing.T) {
 	}
 	// untouched sections keep defaults
 	if cfg.Store.Driver != "sqlite" || cfg.Object.Driver != "local" ||
-		cfg.Vector.Driver != "qdrant" || cfg.Embedding.Dimension != 256 {
+		cfg.Vector.Driver != "qdrant" || cfg.Vector.Qdrant.Dimension != 256 {
 		t.Errorf("defaults not preserved: %+v", cfg)
 	}
 }

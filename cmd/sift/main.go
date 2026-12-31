@@ -53,7 +53,7 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		Endpoint:   cfg.Vector.Qdrant.Endpoint,
 		APIKey:     cfg.Vector.Qdrant.APIKey,
 		Collection: cfg.Vector.Qdrant.Collection,
-		Dimension:  cfg.Embedding.Dimension,
+		Dimension:  cfg.Vector.Qdrant.Dimension,
 		PoolSize:   cfg.Vector.Qdrant.PoolSize,
 	})
 	if err != nil {

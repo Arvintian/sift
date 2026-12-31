@@ -34,6 +34,7 @@ type QdrantOptions struct {
 type QdrantStore struct {
 	client     *qdrant.Client
 	collection string
+	dimension  int // dense vector size reported by the server for the collection
 }
 
 // NewQdrantStore connects to Qdrant and ensures the collection exists.
@@ -82,7 +83,30 @@ func NewQdrantStore(opts QdrantOptions) (*QdrantStore, error) {
 		client.Close()
 		return nil, err
 	}
-	return &QdrantStore{client: client, collection: opts.Collection}, nil
+	dim, err := collectionDimension(ctx, client, opts.Collection)
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+	return &QdrantStore{client: client, collection: opts.Collection, dimension: dim}, nil
+}
+
+// collectionDimension reads the actual dense vector size of the collection
+// from the server, so pre-flight checks compare against reality rather than
+// the local config (which may drift from an existing collection).
+func collectionDimension(ctx context.Context, client *qdrant.Client, collection string) (int, error) {
+	info, err := client.GetCollectionInfo(ctx, collection)
+	if err != nil {
+		return 0, fmt.Errorf("qdrant: get collection info: %w", err)
+	}
+	vc := info.GetConfig().GetParams().GetVectorsConfig()
+	if p := vc.GetParams(); p != nil {
+		return int(p.GetSize()), nil
+	}
+	for _, p := range vc.GetParamsMap().GetMap() {
+		return int(p.GetSize()), nil // sift uses a single dense vector
+	}
+	return 0, nil
 }
 
 // bootstrapCollection ensures the target collection exists with a
@@ -144,6 +168,9 @@ func (s *QdrantStore) Upsert(ctx context.Context, points []Point) error {
 	if len(points) == 0 {
 		return nil
 	}
+	if err := s.checkDimensions(points); err != nil {
+		return err
+	}
 	structs := make([]*qdrant.PointStruct, 0, len(points))
 	for _, p := range points {
 		payload := map[string]*qdrant.Value{
@@ -183,6 +210,24 @@ func (s *QdrantStore) Upsert(ctx context.Context, points []Point) error {
 		Points:         structs,
 	}); err != nil {
 		return fmt.Errorf("qdrant upsert: %w", err)
+	}
+	return nil
+}
+
+// checkDimensions rejects batches whose vector size differs from the
+// collection's, with an actionable message instead of a raw gRPC error.
+func (s *QdrantStore) checkDimensions(points []Point) error {
+	if s.dimension <= 0 {
+		return nil
+	}
+	for _, p := range points {
+		if len(p.Vectors) == s.dimension {
+			continue
+		}
+		return fmt.Errorf(
+			"qdrant upsert: point %s: vector dimension mismatch: collection %q holds vectors of size %d, but the embedding model produced %d; "+
+				"align the model's vector_dimension capability with vector.qdrant.dimension, or recreate the collection with a new name",
+			p.ID, s.collection, s.dimension, len(p.Vectors))
 	}
 	return nil
 }

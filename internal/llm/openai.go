@@ -39,19 +39,29 @@ const (
 // openAIProvider implements Embedder/ChatModel against OpenAI-compatible
 // HTTP APIs (OpenAI, Azure, DashScope compatible mode, Ollama, vLLM, ...).
 type openAIProvider struct {
-	cfg     model.AIModelConfig
-	model   string
-	client  *http.Client
-	timeout time.Duration
+	cfg       model.AIModelConfig
+	model     string
+	dimension int // requested embedding size from capabilities.vector_dimension (0 = provider default)
+	client    *http.Client
+	timeout   time.Duration
 }
 
 func newOpenAIEmbedder(m *model.AIModel, timeout time.Duration) *openAIProvider {
-	return &openAIProvider{cfg: m.Config, model: m.ModelName, client: sharedClient, timeout: timeout}
+	p := &openAIProvider{cfg: m.Config, model: m.ModelName, client: sharedClient, timeout: timeout}
+	if m.Capabilities.VectorDimension != nil && *m.Capabilities.VectorDimension > 0 {
+		p.dimension = *m.Capabilities.VectorDimension
+	}
+	return p
 }
 
 // Embed implements Embedder.
 func (p *openAIProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
 	body := map[string]any{"model": p.model, "input": texts}
+	if p.dimension > 0 {
+		// OpenAI-compatible "dimensions" parameter (text-embedding-3,
+		// DashScope, ...); unset means the provider's native dimension.
+		body["dimensions"] = p.dimension
+	}
 	var resp struct {
 		Data []struct {
 			Embedding []float32 `json:"embedding"`
@@ -75,8 +85,9 @@ func (p *openAIProvider) Embed(ctx context.Context, texts []string) ([][]float32
 	return out, nil
 }
 
-// Dimension is unknown for remote models; 0 means "infer from first result".
-func (p *openAIProvider) Dimension() int { return 0 }
+// Dimension returns the configured vector size, or 0 when unset (meaning
+// the provider's native dimension applies).
+func (p *openAIProvider) Dimension() int { return p.dimension }
 
 // Chat implements ChatModel.
 func (p *openAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResult, error) {

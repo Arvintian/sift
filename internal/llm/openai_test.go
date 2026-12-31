@@ -2,7 +2,9 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -42,6 +44,50 @@ func TestEmbedHappyPath(t *testing.T) {
 	}
 	if len(vecs) != 1 || len(vecs[0]) != 2 || vecs[0][1] != 0.2 {
 		t.Errorf("vecs = %v", vecs)
+	}
+}
+
+func TestEmbedSendsDimensionsWhenConfigured(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = map[string]any{}
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		fmt.Fprint(w, `{"data":[{"embedding":[0.1,0.2],"index":0}]}`)
+	}))
+	defer srv.Close()
+
+	dim := 512
+	p := newOpenAIEmbedder(&model.AIModel{
+		ModelName:    "test-model",
+		Config:       model.AIModelConfig{APIBase: srv.URL, APIKey: "k"},
+		Capabilities: model.ModelCapabilities{VectorDimension: &dim},
+	}, 5*time.Second)
+	if _, err := p.Embed(context.Background(), []string{"hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if got["dimensions"] != float64(512) {
+		t.Errorf("dimensions not sent: %v", got)
+	}
+	if p.Dimension() != 512 {
+		t.Errorf("Dimension() = %d, want 512", p.Dimension())
+	}
+}
+
+func TestEmbedOmitsDimensionsWhenUnset(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		fmt.Fprint(w, `{"data":[{"embedding":[0.1],"index":0}]}`)
+	}))
+	defer srv.Close()
+
+	if _, err := testProvider(srv.URL).Embed(context.Background(), []string{"hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["dimensions"]; ok {
+		t.Errorf("dimensions must be omitted when unset: %v", got)
 	}
 }
 

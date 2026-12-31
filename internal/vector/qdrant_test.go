@@ -2,6 +2,7 @@ package vector
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -31,6 +32,32 @@ func TestOptionsDefaults(t *testing.T) {
 	}
 	if _, err := New(Options{Driver: "milvus"}); err == nil {
 		t.Error("expected error for unsupported driver")
+	}
+}
+
+func TestCheckDimensions(t *testing.T) {
+	s := &QdrantStore{collection: "sift_chunks", dimension: 4}
+
+	ok := []Point{{ID: "c1", Vectors: []float32{0.1, 0.2, 0.3, 0.4}}}
+	if err := s.checkDimensions(ok); err != nil {
+		t.Errorf("matching dimension must pass: %v", err)
+	}
+
+	bad := []Point{{ID: "c2", Vectors: []float32{0.1, 0.2}}}
+	err := s.checkDimensions(bad)
+	if err == nil {
+		t.Fatal("mismatched dimension must fail")
+	}
+	if !strings.Contains(err.Error(), "dimension mismatch") ||
+		!strings.Contains(err.Error(), "c2") ||
+		!strings.Contains(err.Error(), "sift_chunks") {
+		t.Errorf("unhelpful error: %v", err)
+	}
+
+	// Unknown collection dimension (info unavailable) disables the check.
+	unknown := &QdrantStore{collection: "c", dimension: 0}
+	if err := unknown.checkDimensions(bad); err != nil {
+		t.Errorf("unknown dimension must not block upserts: %v", err)
 	}
 }
 
