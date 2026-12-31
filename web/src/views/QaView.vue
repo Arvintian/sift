@@ -1,15 +1,24 @@
 <script setup lang="ts">
 import { nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Promotion, Delete, Document } from '@element-plus/icons-vue'
-import { askStream, listDatasets } from '../api'
+import { Promotion, Delete, Document, Loading, MagicStick, ArrowDown } from '@element-plus/icons-vue'
+import { ask, askStream, listDatasets } from '../api'
 import { apiError } from '../api/client'
 import { renderMarkdown } from '../utils/markdown'
-import type { Dataset, ChatMessage, SearchResult } from '../api/types'
+import type { Dataset, ChatMessage, QAResponse, SearchResult } from '../api/types'
 
 interface UiMessage {
   role: 'user' | 'assistant'
   content: string
+  // Model thinking text; echoed back in chat_history so the next LLM
+  // call sees the full previous reasoning.
+  reasoning?: string
+  // Thinking UX state: when reasoning began/ended (ms epoch) and the
+  // user's manual expand/collapse override (undefined = auto: expanded
+  // while thinking, collapsed once the answer starts).
+  thinkingStart?: number
+  thinkingMs?: number
+  thinkingOpen?: boolean
   context?: SearchResult[]
   streaming?: boolean
   error?: boolean
@@ -29,8 +38,10 @@ const settings = reactive({
   dataset_id: '' as string,
   top_k: 10,
   retrieval_mode: 'standard',
-  similarity_threshold: 0,
+  // Default 0.3 filters out weak vector matches; users can slide to 0.
+  similarity_threshold: 0.3,
   use_history: true,
+  stream: true,
 })
 
 const ctxVisible = ref(false)
@@ -64,7 +75,12 @@ async function send() {
   const history: ChatMessage[] = settings.use_history
     ? messages.value
         .filter((m) => !m.error)
-        .map((m) => ({ role: m.role, content: m.content }))
+        .map((m) => ({
+          role: m.role,
+          content: m.content,
+          // Forward thinking text so the LLM sees complete prior turns.
+          ...(m.reasoning ? { reasoning_content: m.reasoning } : {}),
+        }))
     : []
   messages.value.push({ role: 'user', content: q })
   // Must be reactive: streaming deltas mutate this object field by field,
@@ -78,22 +94,35 @@ async function send() {
   sending.value = true
   abort = new AbortController()
   try {
-    const final = await askStream(
-      {
-        query: q,
-        dataset_id: settings.dataset_id || undefined,
-        top_k: settings.top_k,
-        retrieval_mode: settings.retrieval_mode,
-        similarity_threshold: settings.similarity_threshold,
-        chat_history: history.length ? history : undefined,
-      },
-      (delta) => {
+    const payload = {
+      query: q,
+      dataset_id: settings.dataset_id || undefined,
+      top_k: settings.top_k,
+      retrieval_mode: settings.retrieval_mode,
+      similarity_threshold: settings.similarity_threshold,
+      chat_history: history.length ? history : undefined,
+    }
+    let final: QAResponse
+    if (settings.stream) {
+      final = await askStream(payload, (delta) => {
+        // First answer chunk ends the thinking phase: freeze its duration.
+        if (assistant.thinkingStart !== undefined && assistant.thinkingMs === undefined) {
+          assistant.thinkingMs = Date.now() - assistant.thinkingStart
+        }
         assistant.content += delta
         scrollBottom()
-      },
-      abort.signal,
-    )
+      }, abort.signal, (r) => {
+        if (assistant.thinkingStart === undefined) assistant.thinkingStart = Date.now()
+        assistant.reasoning = (assistant.reasoning ?? '') + r
+        scrollBottom()
+      })
+    } else {
+      // Blocking call: axios has no AbortSignal support, so the stop
+      // button is hidden in this mode; the answer arrives all at once.
+      final = await ask(payload)
+    }
     assistant.content = final.answer || assistant.content
+    assistant.reasoning = final.reasoning || assistant.reasoning
     assistant.context = final.context
     assistant.searchQuery = final.search_query || undefined
     assistant.queryRewritten = !!final.search_query && final.search_query !== q
@@ -110,6 +139,23 @@ async function send() {
     abort = null
     await scrollBottom()
   }
+}
+
+// thinkingExpanded: the user's manual toggle wins; otherwise auto —
+// expanded while the model is still thinking (no answer chunks yet),
+// collapsed once the answer starts streaming.
+function thinkingExpanded(m: UiMessage): boolean {
+  return m.thinkingOpen ?? (m.streaming && !m.content)
+}
+
+function toggleThinking(m: UiMessage) {
+  m.thinkingOpen = !thinkingExpanded(m)
+}
+
+function thinkingTitle(m: UiMessage): string {
+  if (m.streaming && !m.content) return '思考中…'
+  if (m.thinkingMs) return `已思考 ${(m.thinkingMs / 1000).toFixed(1)} 秒`
+  return '思考过程'
 }
 
 function stop() {
@@ -145,7 +191,30 @@ onMounted(loadDatasets)
           class="msg"
           :class="m.role"
         >
-          <div class="bubble" :class="{ error: m.error }">
+          <div
+            v-if="m.role === 'assistant' && m.reasoning"
+            class="thinking"
+          >
+            <div class="thinking-header" @click="toggleThinking(m)">
+              <el-icon v-if="m.streaming && !m.content" class="is-loading"><Loading /></el-icon>
+              <el-icon v-else><MagicStick /></el-icon>
+              <span>{{ thinkingTitle(m) }}</span>
+              <span v-if="!thinkingExpanded(m)" class="thinking-count">{{ m.reasoning.length }} 字</span>
+              <el-icon class="thinking-arrow" :class="{ expanded: thinkingExpanded(m) }">
+                <ArrowDown />
+              </el-icon>
+            </div>
+            <div v-show="thinkingExpanded(m)" class="thinking-content">
+              <span>{{ m.reasoning }}</span>
+              <span v-if="m.streaming && !m.content" class="cursor">▍</span>
+            </div>
+          </div>
+          <!-- While only thinking has arrived, the panel above already
+               shows progress; an empty bubble would be redundant. -->
+          <div
+            v-if="!(m.role === 'assistant' && !m.content && m.reasoning)"
+            class="bubble" :class="{ error: m.error }"
+          >
             <!-- Render markdown only once streaming finished; mid-stream
                  partial markdown would flicker between renders. -->
             <span
@@ -185,13 +254,16 @@ onMounted(loadDatasets)
         />
         <div class="qa-actions">
           <div>
-            <el-button v-if="sending" @click="stop">停止</el-button>
+            <el-button v-if="sending && settings.stream" @click="stop">停止</el-button>
             <el-button v-else type="primary" :icon="Promotion" :disabled="!input.trim()" @click="send">
               发送
             </el-button>
             <el-button :icon="Delete" @click="clear">清空</el-button>
           </div>
-          <el-checkbox v-model="settings.use_history" size="small">携带对话历史</el-checkbox>
+          <div>
+            <el-checkbox v-model="settings.use_history" size="small">携带对话历史</el-checkbox>
+            <el-checkbox v-model="settings.stream" size="small">流式输出</el-checkbox>
+          </div>
         </div>
       </div>
     </div>
@@ -303,6 +375,49 @@ onMounted(loadDatasets)
   font-size: 12px;
   color: #909399;
   word-break: break-all;
+}
+
+.thinking {
+  max-width: 76%;
+  margin-bottom: 8px;
+  border: 1px solid #e4e7ed;
+  border-radius: 10px;
+  background: #f7f8fa;
+  font-size: 12px;
+  overflow: hidden;
+}
+
+.thinking-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  cursor: pointer;
+  user-select: none;
+  color: #606266;
+}
+
+.thinking-count {
+  color: #c0c4cc;
+}
+
+.thinking-arrow {
+  margin-left: auto;
+  color: #909399;
+  transition: transform 0.2s;
+}
+
+.thinking-arrow.expanded {
+  transform: rotate(180deg);
+}
+
+.thinking-content {
+  padding: 8px 12px 10px 32px;
+  white-space: pre-wrap;
+  color: #909399;
+  line-height: 1.7;
+  max-height: 260px;
+  overflow: auto;
 }
 .qa-input {
   border-top: 1px solid #e4e7ed;

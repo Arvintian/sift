@@ -134,6 +134,7 @@ export async function askStream(
   },
   onDelta: (delta: string) => void,
   signal?: AbortSignal,
+  onReasoning?: (delta: string) => void,
 ): Promise<QAResponse> {
   const resp = await fetch('/api/v1/qa', {
     method: 'POST',
@@ -179,6 +180,7 @@ export async function askStream(
       try {
         const payload = JSON.parse(data)
         if (event === 'delta') onDelta(payload.delta ?? '')
+        else if (event === 'reasoning') onReasoning?.(payload.delta ?? '')
         else if (event === 'done') final = payload as QAResponse
         else if (event === 'error') streamErr = payload.message ?? 'unknown error'
       } catch { /* malformed frame, skip */ }

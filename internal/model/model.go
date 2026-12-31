@@ -45,14 +45,20 @@ type AIModel struct {
 
 // AIModelConfig holds provider credentials and generation parameters.
 type AIModelConfig struct {
-	APIKey     string `json:"api_key,omitempty"`
-	APIBase    string `json:"api_base,omitempty"`
-	APIHeader  string `json:"api_header,omitempty"`
-	APIVersion string `json:"api_version,omitempty"`
-	OrgID      string `json:"org_id,omitempty"`
+	APIKey  string `json:"api_key,omitempty"`
+	APIBase string `json:"api_base,omitempty"`
 
-	Temperature      *float64 `json:"temperature,omitempty"`
-	MaxTokens        *int     `json:"max_tokens,omitempty"`
+	Temperature *float64 `json:"temperature,omitempty"`
+	MaxTokens   *int     `json:"max_tokens,omitempty"`
+	// EnableThinking controls reasoning-model thinking mode (Qwen/DashScope
+	// and compatible deployments). Nil means "unset": the parameter is not
+	// sent at all, which keeps providers that reject unknown arguments
+	// (e.g. OpenAI proper) working.
+	EnableThinking *bool `json:"enable_thinking,omitempty"`
+	// RewriteThinking independently controls thinking mode for the QA
+	// query-rewrite call. Nil means "unset": nothing is sent and the
+	// provider default applies. Independent of EnableThinking.
+	RewriteThinking  *bool    `json:"rewrite_thinking,omitempty"`
 	TopP             *float64 `json:"top_p,omitempty"`
 	FrequencyPenalty *float64 `json:"frequency_penalty,omitempty"`
 	PresencePenalty  *float64 `json:"presence_penalty,omitempty"`
@@ -191,6 +197,11 @@ type Job struct {
 type ChatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+	// ReasoningContent carries the model's thinking text on assistant
+	// turns echoed back by clients. Providers that support it (DeepSeek,
+	// DashScope Qwen, ...) accept it in history; it is only serialized
+	// when non-empty so providers without the concept are unaffected.
+	ReasoningContent string `json:"reasoning_content,omitempty"`
 }
 
 // SearchResult is one retrieved chunk.

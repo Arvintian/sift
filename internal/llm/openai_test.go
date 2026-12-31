@@ -62,12 +62,27 @@ func TestChatHappyPath(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	answer, err := testProvider(srv.URL).Chat(context.Background(), chatReq())
+	res, err := testProvider(srv.URL).Chat(context.Background(), chatReq())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if answer != "hello there" {
-		t.Errorf("answer = %q", answer)
+	if res.Content != "hello there" {
+		t.Errorf("answer = %q", res.Content)
+	}
+}
+
+func TestChatBlockingReasoning(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"ans","reasoning_content":"think"}}]}`)
+	}))
+	defer srv.Close()
+
+	res, err := testProvider(srv.URL).Chat(context.Background(), chatReq())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Content != "ans" || res.Reasoning != "think" {
+		t.Errorf("result = %+v", res)
 	}
 }
 
@@ -84,12 +99,12 @@ func TestChatRetriesOn500(t *testing.T) {
 	defer srv.Close()
 
 	p := testProvider(srv.URL)
-	answer, err := p.Chat(context.Background(), chatReq())
+	res, err := p.Chat(context.Background(), chatReq())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if answer != "ok" || calls.Load() != 2 {
-		t.Errorf("answer = %q, calls = %d", answer, calls.Load())
+	if res.Content != "ok" || calls.Load() != 2 {
+		t.Errorf("answer = %q, calls = %d", res.Content, calls.Load())
 	}
 }
 
@@ -126,16 +141,40 @@ func TestChatStreamAssemblesDeltas(t *testing.T) {
 	defer srv.Close()
 
 	var deltas []string
-	answer, err := testProvider(srv.URL).ChatStream(context.Background(), chatReq(),
-		func(d string) { deltas = append(deltas, d) })
+	res, err := testProvider(srv.URL).ChatStream(context.Background(), chatReq(),
+		func(d string) { deltas = append(deltas, d) }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if answer != "Hello there" {
-		t.Errorf("answer = %q", answer)
+	if res.Content != "Hello there" {
+		t.Errorf("answer = %q", res.Content)
 	}
 	if len(deltas) != 3 {
 		t.Errorf("deltas = %v", deltas)
+	}
+}
+
+func TestChatStreamReasoningDeltas(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"th\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"ink\"}}]}\n\n")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ans\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	var reasoning []string
+	res, err := testProvider(srv.URL).ChatStream(context.Background(), chatReq(),
+		nil, func(r string) { reasoning = append(reasoning, r) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Content != "ans" || res.Reasoning != "think" {
+		t.Errorf("result = %+v", res)
+	}
+	if len(reasoning) != 2 {
+		t.Errorf("reasoning deltas = %v", reasoning)
 	}
 }
 
@@ -146,19 +185,19 @@ func TestChatStreamEmptyStreamFails(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if _, err := testProvider(srv.URL).ChatStream(context.Background(), chatReq(), nil); err == nil {
+	if _, err := testProvider(srv.URL).ChatStream(context.Background(), chatReq(), nil, nil); err == nil {
 		t.Error("expected error for empty stream")
 	}
 }
 
 func TestConsumeSSESkipsMalformedFrames(t *testing.T) {
 	stream := "data: not-json\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: [DONE]\n"
-	answer, err := consumeSSE(strings.NewReader(stream), nil)
+	res, err := consumeSSE(strings.NewReader(stream), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if answer != "a" {
-		t.Errorf("answer = %q", answer)
+	if res.Content != "a" {
+		t.Errorf("answer = %q", res.Content)
 	}
 }
 

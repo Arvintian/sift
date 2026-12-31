@@ -15,7 +15,8 @@ const form = reactive({
   dataset_id: '' as string,
   top_k: 10,
   retrieval_mode: 'standard',
-  similarity_threshold: 0,
+  // Default 0.3 filters out weak vector matches; users can slide to 0.
+  similarity_threshold: 0.3,
   tags: '' as string,
 })
 

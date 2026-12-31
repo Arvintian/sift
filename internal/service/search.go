@@ -241,11 +241,13 @@ func resolveEmbedder(ctx context.Context, deps Deps, ds *model.Dataset) (llm.Emb
 }
 
 // resolveChatModel picks the dataset analysis model, then the default chat
-// model.
-func resolveChatModel(ctx context.Context, deps Deps, ds *model.Dataset) (llm.ChatModel, error) {
+// model. It also returns the resolved model record so callers can inspect
+// its configuration (e.g. thinking-mode support); the record is best-effort
+// and may be nil.
+func resolveChatModel(ctx context.Context, deps Deps, ds *model.Dataset) (*model.AIModel, llm.ChatModel, error) {
 	if ds.AnalysisModelID != nil && *ds.AnalysisModelID != "" {
 		if c, err := deps.LLM.ChatModel(*ds.AnalysisModelID); err == nil {
-			return c, nil
+			return getModelOrNil(deps, *ds.AnalysisModelID), c, nil
 		} else {
 			deps.Logger.Warn("analysis model unavailable, falling back",
 				"model_id", *ds.AnalysisModelID, "err", err)
@@ -253,10 +255,20 @@ func resolveChatModel(ctx context.Context, deps Deps, ds *model.Dataset) (llm.Ch
 	}
 	if def, err := deps.Store.FindDefaultModel(ctx, model.ModelTypeChat); err == nil {
 		if c, err := deps.LLM.ChatModel(def.ID); err == nil {
-			return c, nil
+			return getModelOrNil(deps, def.ID), c, nil
 		}
 	}
-	return nil, model.BadRequest("no chat model configured for this dataset")
+	return nil, nil, model.BadRequest("no chat model configured for this dataset")
+}
+
+// getModelOrNil loads a model record for configuration inspection; the
+// client already resolved successfully, so a load failure is non-fatal.
+func getModelOrNil(deps Deps, id string) *model.AIModel {
+	m, err := deps.Store.GetModel(context.Background(), id)
+	if err != nil {
+		return nil
+	}
+	return m
 }
 
 // ---------------------------------------------------------------------------
@@ -291,24 +303,29 @@ type QAResponse struct {
 	Context []model.SearchResult `json:"context"`
 	// SearchQuery is the query actually sent to retrieval; it differs
 	// from the user's question when multi-turn rewriting kicked in.
-	SearchQuery string               `json:"search_query"`
+	SearchQuery string `json:"search_query"`
+	// Reasoning is the model's thinking text, when the model emits one.
+	// Clients may echo it back in chat_history so the next turn's LLM
+	// call sees the full previous reasoning.
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 const qaSystemPrompt = `You are a precise question-answering assistant. Answer the user's question using ONLY the provided context. If the context does not contain the answer, say so. Cite source document titles when useful. Answer in the language of the question.`
 
 // Ask retrieves context then generates an answer.
 func (s *QAService) Ask(ctx context.Context, req *QARequest) (*QAResponse, error) {
-	return s.ask(ctx, req, nil)
+	return s.ask(ctx, req, nil, nil)
 }
 
 // AskStream retrieves context then generates an answer, invoking onDelta
-// with each generated chunk as it arrives. It streams when the provider
-// supports SSE and falls back to a blocking call otherwise.
-func (s *QAService) AskStream(ctx context.Context, req *QARequest, onDelta func(string)) (*QAResponse, error) {
-	return s.ask(ctx, req, onDelta)
+// with each answer chunk and onReasoning with each thinking chunk as they
+// arrive (either may be nil). It streams when a callback is given and
+// falls back to a blocking call otherwise.
+func (s *QAService) AskStream(ctx context.Context, req *QARequest, onDelta func(string), onReasoning func(string)) (*QAResponse, error) {
+	return s.ask(ctx, req, onDelta, onReasoning)
 }
 
-func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string)) (*QAResponse, error) {
+func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string), onReasoning func(string)) (*QAResponse, error) {
 	if strings.TrimSpace(req.Query) == "" {
 		return nil, model.BadRequest("query is required")
 	}
@@ -316,7 +333,7 @@ func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string
 	if err != nil {
 		return nil, mapStoreErr(err, "dataset")
 	}
-	chat, err := resolveChatModel(ctx, s.deps, ds)
+	chatModel, chat, err := resolveChatModel(ctx, s.deps, ds)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +350,7 @@ func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string
 	}
 	searchQuery := req.Query
 	if len(chatHistory) > 0 {
-		rewritten, err := rewriteQuery(ctx, chat, chatHistory, req.Query)
+		rewritten, err := rewriteQuery(ctx, chat, chatHistory, req.Query, rewriteExtra(chatModel))
 		if err != nil {
 			s.deps.Logger.Warn("qa: query rewrite failed, using raw query",
 				"dataset_id", ds.ID, "err", err)
@@ -355,44 +372,63 @@ func (s *QAService) ask(ctx context.Context, req *QARequest, onDelta func(string
 	}
 
 	prompt := buildQAPrompt(req.Query, searchResp.Results, qaSystemPrompt, chatHistory)
-	var answer string
-	if onDelta != nil {
-		answer, err = chat.ChatStream(ctx, prompt, onDelta)
+	var result *llm.ChatResult
+	if onDelta != nil || onReasoning != nil {
+		result, err = chat.ChatStream(ctx, prompt, onDelta, onReasoning)
 	} else {
-		answer, err = chat.Chat(ctx, prompt)
+		result, err = chat.Chat(ctx, prompt)
 	}
 	if err != nil {
 		return nil, model.Internal(err)
 	}
-	return &QAResponse{Answer: answer, Context: searchResp.Results, SearchQuery: searchQuery}, nil
+	return &QAResponse{
+		Answer:      result.Content,
+		Reasoning:   result.Reasoning,
+		Context:     searchResp.Results,
+		SearchQuery: searchQuery,
+	}, nil
 }
 
-// maxHistoryMessages caps how many conversation turns are kept for
-// rewriting and prompting, bounding prompt growth on long conversations.
+// maxHistoryMessages caps how many conversation turns are kept for the
+// query rewrite, bounding its prompt on long conversations. The answer
+// prompt is not capped (see sanitizeHistory).
 const maxHistoryMessages = 20
 
 const rewriteSystemPrompt = `You are a query rewriter for a retrieval system. Given the conversation history, rewrite the user's latest message into a standalone search query that makes sense without the conversation (resolve pronouns and references). Output ONLY the rewritten query, nothing else.`
 
+// rewriteExtra decides the thinking mode of the query-rewrite call. It is
+// driven solely by RewriteThinking: set means send that value, unset
+// means send nothing and let the provider default apply. Independent of
+// EnableThinking, which governs regular calls.
+func rewriteExtra(m *model.AIModel) map[string]any {
+	if m != nil && m.Config.RewriteThinking != nil {
+		return map[string]any{"enable_thinking": *m.Config.RewriteThinking}
+	}
+	return nil
+}
+
 // rewriteQuery asks the chat model to turn a follow-up question into a
 // standalone retrieval query using the conversation history.
-func rewriteQuery(ctx context.Context, chat llm.ChatModel, history []model.ChatMessage, query string) (string, error) {
+func rewriteQuery(ctx context.Context, chat llm.ChatModel, history []model.ChatMessage, query string, extra map[string]any) (string, error) {
 	msgs := []model.ChatMessage{{Role: "system", Content: rewriteSystemPrompt}}
-	msgs = append(msgs, sanitizeHistory(history)...)
+	msgs = append(msgs, capHistory(sanitizeHistory(history))...)
 	msgs = append(msgs, model.ChatMessage{Role: "user", Content: query})
 
-	out, err := chat.Chat(ctx, llm.ChatRequest{Messages: msgs})
+	res, err := chat.Chat(ctx, llm.ChatRequest{Messages: msgs, Extra: extra})
 	if err != nil {
 		return "", err
 	}
-	out = strings.TrimSpace(out)
+	out := strings.TrimSpace(res.Content)
 	if out == "" {
 		return "", fmt.Errorf("rewriter returned an empty query")
 	}
 	return out, nil
 }
 
-// sanitizeHistory keeps only non-empty user/assistant turns, capped at the
-// most recent maxHistoryMessages entries.
+// sanitizeHistory keeps only non-empty user/assistant turns. It does not
+// cap the count: the answer prompt includes the full conversation so the
+// system+history prefix grows append-only, keeping it cacheable on the
+// provider side.
 func sanitizeHistory(history []model.ChatMessage) []model.ChatMessage {
 	out := make([]model.ChatMessage, 0, len(history))
 	for _, m := range history {
@@ -401,15 +437,29 @@ func sanitizeHistory(history []model.ChatMessage) []model.ChatMessage {
 		}
 		out = append(out, m)
 	}
-	if len(out) > maxHistoryMessages {
-		out = out[len(out)-maxHistoryMessages:]
-	}
 	return out
 }
 
+// capHistory keeps only the most recent maxHistoryMessages entries. Used by
+// the query-rewrite path, where a long history adds cost without helping a
+// one-shot rewrite.
+func capHistory(history []model.ChatMessage) []model.ChatMessage {
+	if len(history) <= maxHistoryMessages {
+		return history
+	}
+	return history[len(history)-maxHistoryMessages:]
+}
+
 // buildQAPrompt assembles the answer prompt: system instructions, the
-// sanitized conversation history (multi-turn), then the retrieved context
-// and the current question.
+// sanitized conversation history (multi-turn), the retrieved context as its
+// own message, and the raw question as the final user message.
+//
+// The layout keeps the prompt prefix cache-friendly: history turns are
+// verbatim user/assistant messages — exactly what clients echo back in
+// chat_history — so system + history forms a stable, append-only prefix
+// across turns. Folding context into the question message instead would
+// make every history user message differ from what the client returns,
+// defeating provider-side prefix caching.
 func buildQAPrompt(query string, results []model.SearchResult, system string, history []model.ChatMessage) llm.ChatRequest {
 	var sb strings.Builder
 	for i, r := range results {
@@ -421,9 +471,9 @@ func buildQAPrompt(query string, results []model.SearchResult, system string, hi
 	}
 	msgs := []model.ChatMessage{{Role: "system", Content: system}}
 	msgs = append(msgs, sanitizeHistory(history)...)
-	msgs = append(msgs, model.ChatMessage{
-		Role:    "user",
-		Content: "Context:\n" + sb.String() + "\nQuestion: " + query,
-	})
+	if sb.Len() > 0 {
+		msgs = append(msgs, model.ChatMessage{Role: "user", Content: "Context:\n" + sb.String()})
+	}
+	msgs = append(msgs, model.ChatMessage{Role: "user", Content: query})
 	return llm.ChatRequest{Messages: msgs}
 }

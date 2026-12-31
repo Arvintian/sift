@@ -80,10 +80,11 @@ func (h *handlers) ask(c *gin.Context) {
 	writeJSON(c, http.StatusOK, resp)
 }
 
-// askStream answers over server-sent events. Each generated chunk is
-// emitted as a "delta" event; a final "done" event carries the full
-// response (answer + cited context). Failures before the first event are
-// reported as a single "error" event because headers are already sent.
+// askStream answers over server-sent events. Each answer chunk is emitted
+// as a "delta" event and each thinking chunk as a "reasoning" event; a
+// final "done" event carries the full response (answer + reasoning +
+// cited context). Failures before the first event are reported as a single
+// "error" event because headers are already sent.
 func (h *handlers) askStream(c *gin.Context, req *service.QARequest) {
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
@@ -98,9 +99,10 @@ func (h *handlers) askStream(c *gin.Context, req *service.QARequest) {
 		}
 	}
 
-	resp, err := h.services.QA.AskStream(c.Request.Context(), req, func(delta string) {
-		send("delta", map[string]string{"delta": delta})
-	})
+	resp, err := h.services.QA.AskStream(c.Request.Context(), req,
+		func(delta string) { send("delta", map[string]string{"delta": delta}) },
+		func(reasoning string) { send("reasoning", map[string]string{"delta": reasoning}) },
+	)
 	if err != nil {
 		send("error", map[string]string{"message": err.Error()})
 		return

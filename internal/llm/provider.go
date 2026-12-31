@@ -11,6 +11,11 @@ import (
 // ChatRequest is a chat completion request.
 type ChatRequest struct {
 	Messages []model.ChatMessage
+	// Extra holds per-call body parameters merged over the model-level
+	// configuration (extra_parameters included), e.g. forcing a rewrite
+	// call into non-thinking mode. Only set keys the target provider is
+	// known to accept.
+	Extra map[string]any
 }
 
 // Embedder embeds texts into vectors.
@@ -20,12 +25,21 @@ type Embedder interface {
 	Name() string
 }
 
+// ChatResult is the outcome of a chat completion.
+type ChatResult struct {
+	Content string
+	// Reasoning holds the model's thinking text when it emits one
+	// (streaming: accumulated from deltas; blocking: from the response).
+	Reasoning string
+}
+
 // ChatModel performs chat completions.
 type ChatModel interface {
-	Chat(ctx context.Context, req ChatRequest) (string, error)
-	// ChatStream performs a streaming chat completion, invoking delta for
-	// each content chunk as it arrives. It returns the full answer.
-	ChatStream(ctx context.Context, req ChatRequest, delta func(string)) (string, error)
+	Chat(ctx context.Context, req ChatRequest) (*ChatResult, error)
+	// ChatStream performs a streaming chat completion, invoking onDelta
+	// for each answer chunk and onReasoning for each thinking chunk as
+	// they arrive (either may be nil). It returns the full result.
+	ChatStream(ctx context.Context, req ChatRequest, onDelta func(string), onReasoning func(string)) (*ChatResult, error)
 	Name() string
 }
 

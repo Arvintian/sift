@@ -79,6 +79,7 @@ type testEnv struct {
 	vectors  *fakeVectors
 	objects  object.ObjectStore
 	services *service.Services
+	factory  *llm.FactoryImpl
 	token    string
 }
 
@@ -108,7 +109,7 @@ func newTestEnv(t *testing.T, token string) *testEnv {
 		Pipeline: pipe, Logger: logger, MaxTopK: 50, SearchMultiplier: 4,
 	})
 	srv := New(cfg, svcs, logger)
-	return &testEnv{engine: srv.Engine(), store: st, vectors: vecs, objects: objs, services: svcs, token: token}
+	return &testEnv{engine: srv.Engine(), store: st, vectors: vecs, objects: objs, services: svcs, factory: factory, token: token}
 }
 
 // do performs a request against the test engine with optional bearer token.
@@ -181,12 +182,13 @@ func stubLLM(t *testing.T) *httptest.Server {
 			json.NewDecoder(r.Body).Decode(&req)
 			if req.Stream {
 				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"th\"}}]}\n\n")
 				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"st\"}}]}\n\n")
 				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ream\"}}]}\n\n")
 				fmt.Fprint(w, "data: [DONE]\n\n")
 				return
 			}
-			fmt.Fprint(w, `{"choices":[{"message":{"content":"stub answer"}}]}`)
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"stub answer","reasoning_content":"why"}}]}`)
 		default:
 			t.Errorf("unexpected provider path %s", r.URL.Path)
 			w.WriteHeader(404)
@@ -535,6 +537,9 @@ func TestQAHandlerAndStreaming(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "stub answer") {
 		t.Errorf("qa = %d %s", w.Code, w.Body.String())
 	}
+	if !strings.Contains(w.Body.String(), `"reasoning":"why"`) {
+		t.Errorf("blocking qa missing reasoning: %s", w.Body.String())
+	}
 
 	// streaming answer via SSE
 	w = e.doJSON(t, "POST", "/api/v1/qa", map[string]any{"query": "q", "dataset_id": did, "stream": true})
@@ -547,6 +552,9 @@ func TestQAHandlerAndStreaming(t *testing.T) {
 	body := w.Body.String()
 	if !strings.Contains(body, "event: delta") || !strings.Contains(body, "stream") {
 		t.Errorf("missing delta events: %s", body)
+	}
+	if !strings.Contains(body, "event: reasoning") || !strings.Contains(body, `"reasoning":"th"`) {
+		t.Errorf("missing reasoning events: %s", body)
 	}
 	// the stub streams "st"+"ream"; the done event carries the assembled text
 	if !strings.Contains(body, "event: done") || !strings.Contains(body, `"answer":"stream"`) {
@@ -564,14 +572,16 @@ type multiTurnStub struct {
 	embeds   []string              // inputs sent to /embeddings
 	chats    [][]model.ChatMessage // messages of each /chat/completions call
 	isStream []bool
+	thinking []*bool // enable_thinking flag of each /chat/completions call
 }
 
 func (s *multiTurnStub) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Input    []string            `json:"input"`
-			Stream   bool                `json:"stream"`
-			Messages []model.ChatMessage `json:"messages"`
+			Input          []string            `json:"input"`
+			Stream         bool                `json:"stream"`
+			Messages       []model.ChatMessage `json:"messages"`
+			EnableThinking *bool               `json:"enable_thinking"`
 		}
 		json.NewDecoder(r.Body).Decode(&body)
 		switch r.URL.Path {
@@ -587,6 +597,7 @@ func (s *multiTurnStub) handler() http.Handler {
 			s.mu.Lock()
 			s.chats = append(s.chats, req.Messages)
 			s.isStream = append(s.isStream, req.Stream)
+			s.thinking = append(s.thinking, req.EnableThinking)
 			s.mu.Unlock()
 
 			// rewrite calls are recognized by their system prompt
@@ -616,6 +627,13 @@ func TestQAMultiTurnFollowUp(t *testing.T) {
 	defer srv.Close()
 
 	saveModelWithBase(t, e, srv.URL, "chat1", model.ModelTypeChat, true)
+	// Declare thinking support so the rewrite call must force it off.
+	if err := e.store.UpdateModel(context.Background(), "chat1", func(m *model.AIModel) {
+		on := true
+		m.Config.EnableThinking = &on
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	// seedIndexedDocument creates dataset "kb" with emb1, a document,
 	// chunks and vectors; QA runs against that same dataset.
@@ -640,7 +658,7 @@ func TestQAMultiTurnFollowUp(t *testing.T) {
 	if len(stub.embeds) != 1 || stub.embeds[0] != "sift 用什么向量库" {
 		t.Errorf("turn 1 embeds = %v", stub.embeds)
 	}
-	stub.embeds, stub.chats = nil, nil
+	stub.embeds, stub.chats, stub.thinking = nil, nil, nil
 	stub.mu.Unlock()
 
 	// second turn: follow-up with history -> rewrite + retrieval on
@@ -650,7 +668,7 @@ func TestQAMultiTurnFollowUp(t *testing.T) {
 		"dataset_id": did,
 		"chat_history": []model.ChatMessage{
 			{Role: "user", Content: "sift 用什么向量库"},
-			{Role: "assistant", Content: "sift 目前只支持 qdrant"},
+			{Role: "assistant", Content: "sift 目前只支持 qdrant", ReasoningContent: "思考:qdrant"},
 		},
 	})
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "follow-up answer") {
@@ -658,7 +676,6 @@ func TestQAMultiTurnFollowUp(t *testing.T) {
 	}
 
 	stub.mu.Lock()
-	defer stub.mu.Unlock()
 	// call 1 = rewrite, call 2 = answer
 	if len(stub.chats) != 2 {
 		t.Fatalf("expected rewrite + answer calls, got %d", len(stub.chats))
@@ -677,9 +694,74 @@ func TestQAMultiTurnFollowUp(t *testing.T) {
 	if !strings.Contains(allContent.String(), "Context:") || !strings.Contains(allContent.String(), "body text") {
 		t.Error("answer prompt missing retrieved context")
 	}
+	// prefix-cache layout: history turns must be verbatim (matching what
+	// clients echo back) and the final message must be the raw query, not a
+	// context+question merge.
+	answerMsgs := stub.chats[1]
+	if last := answerMsgs[len(answerMsgs)-1]; last.Role != "user" || last.Content != "那它还支持 MySQL 吗" {
+		t.Errorf("answer prompt last message is not the raw query: %+v", last)
+	}
+	if h := answerMsgs[1]; h.Role != "user" || h.Content != "sift 用什么向量库" {
+		t.Errorf("answer prompt history user message not verbatim: %+v", h)
+	}
+	// echoed reasoning must reach the LLM so the next turn sees the full
+	// previous thinking
+	if a := answerMsgs[2]; a.ReasoningContent != "思考:qdrant" {
+		t.Errorf("history reasoning_content not forwarded to LLM: %+v", a)
+	}
 	// retrieval must have used the rewritten standalone query
 	if len(stub.embeds) != 1 || stub.embeds[0] != "sift supported vector databases" {
 		t.Errorf("embeds after rewrite = %v", stub.embeds)
+	}
+	// thinking mode: rewrite_thinking is unset, so the rewrite call sends
+	// no parameter (provider default applies) while the answer call keeps
+	// the model-level enable_thinking=true.
+	if len(stub.thinking) != 2 {
+		t.Fatalf("expected 2 chat calls with thinking flags, got %d", len(stub.thinking))
+	}
+	// rewrite_thinking unset → no per-call override: the rewrite call
+	// inherits the model-level enable_thinking=true.
+	if stub.thinking[0] == nil || !*stub.thinking[0] {
+		t.Errorf("rewrite call must inherit model-level enable_thinking=true, got %v", stub.thinking[0])
+	}
+	if stub.thinking[1] == nil || !*stub.thinking[1] {
+		t.Errorf("answer call must keep enable_thinking=true, got %v", stub.thinking[1])
+	}
+	stub.mu.Unlock()
+
+	// RewriteThinking=false independently overrides the rewrite call
+	// (model-level stays true); the answer call is unaffected.
+	if err := e.store.UpdateModel(context.Background(), "chat1", func(m *model.AIModel) {
+		off := false
+		m.Config.RewriteThinking = &off
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.factory.Invalidate("chat1") // direct store writes bypass the service layer
+	stub.mu.Lock()
+	stub.embeds, stub.chats, stub.thinking = nil, nil, nil
+	stub.mu.Unlock()
+	w = e.doJSON(t, "POST", "/api/v1/qa", map[string]any{
+		"query":      "那它还支持 MySQL 吗",
+		"dataset_id": did,
+		"chat_history": []model.ChatMessage{
+			{Role: "user", Content: "sift 用什么向量库"},
+			{Role: "assistant", Content: "sift 目前只支持 qdrant"},
+		},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("turn 3 = %d %s", w.Code, w.Body.String())
+	}
+	stub.mu.Lock()
+	defer stub.mu.Unlock()
+	if len(stub.thinking) != 2 {
+		t.Fatalf("expected 2 chat calls, got %d", len(stub.thinking))
+	}
+	if stub.thinking[0] == nil || *stub.thinking[0] {
+		t.Errorf("rewrite call must honor rewrite_thinking=false, got %v", stub.thinking[0])
+	}
+	if stub.thinking[1] == nil || !*stub.thinking[1] {
+		t.Errorf("answer call must keep enable_thinking=true, got %v", stub.thinking[1])
 	}
 }
 

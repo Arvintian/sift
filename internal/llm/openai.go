@@ -79,21 +79,27 @@ func (p *openAIProvider) Embed(ctx context.Context, texts []string) ([][]float32
 func (p *openAIProvider) Dimension() int { return 0 }
 
 // Chat implements ChatModel.
-func (p *openAIProvider) Chat(ctx context.Context, req ChatRequest) (string, error) {
-	return p.chatWithStream(ctx, req, nil)
+func (p *openAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResult, error) {
+	return p.chatWithStream(ctx, req, nil, nil)
 }
 
-// ChatStream implements ChatModel using server-sent events. delta is
-// invoked with each content chunk as it arrives; the returned string is the
-// full assembled answer.
-func (p *openAIProvider) ChatStream(ctx context.Context, req ChatRequest, delta func(string)) (string, error) {
-	return p.chatWithStream(ctx, req, delta)
+// ChatStream implements ChatModel using server-sent events. onDelta is
+// invoked with each answer chunk and onReasoning with each thinking chunk
+// as they arrive; the returned result holds the full assembled texts.
+func (p *openAIProvider) ChatStream(ctx context.Context, req ChatRequest, onDelta func(string), onReasoning func(string)) (*ChatResult, error) {
+	return p.chatWithStream(ctx, req, onDelta, onReasoning)
 }
 
-func (p *openAIProvider) chatWithStream(ctx context.Context, req ChatRequest, delta func(string)) (string, error) {
-	msgs := make([]map[string]string, 0, len(req.Messages))
+func (p *openAIProvider) chatWithStream(ctx context.Context, req ChatRequest, onDelta func(string), onReasoning func(string)) (*ChatResult, error) {
+	msgs := make([]map[string]any, 0, len(req.Messages))
 	for _, m := range req.Messages {
-		msgs = append(msgs, map[string]string{"role": m.Role, "content": m.Content})
+		entry := map[string]any{"role": m.Role, "content": m.Content}
+		// Echoed thinking text: only sent when present so providers
+		// without the concept never see the field.
+		if m.ReasoningContent != "" {
+			entry["reasoning_content"] = m.ReasoningContent
+		}
+		msgs = append(msgs, entry)
 	}
 	body := map[string]any{"model": p.model, "messages": msgs}
 	if p.cfg.Temperature != nil {
@@ -105,28 +111,39 @@ func (p *openAIProvider) chatWithStream(ctx context.Context, req ChatRequest, de
 	if p.cfg.TopP != nil {
 		body["top_p"] = *p.cfg.TopP
 	}
+	if p.cfg.EnableThinking != nil {
+		body["enable_thinking"] = *p.cfg.EnableThinking
+	}
 	for k, v := range p.cfg.ExtraParameters {
 		body[k] = v
 	}
+	// Per-call overrides win over everything configured on the model.
+	for k, v := range req.Extra {
+		body[k] = v
+	}
 
-	if delta != nil {
-		return p.postStream(ctx, "/chat/completions", body, delta)
+	if onDelta != nil || onReasoning != nil {
+		return p.postStream(ctx, "/chat/completions", body, onDelta, onReasoning)
 	}
 
 	var resp struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
 	if err := p.post(ctx, "/chat/completions", body, &resp); err != nil {
-		return "", err
+		return nil, err
 	}
 	if len(resp.Choices) == 0 {
-		return "", fmt.Errorf("chat provider returned no choices")
+		return nil, fmt.Errorf("chat provider returned no choices")
 	}
-	return resp.Choices[0].Message.Content, nil
+	return &ChatResult{
+		Content:   resp.Choices[0].Message.Content,
+		Reasoning: resp.Choices[0].Message.ReasoningContent,
+	}, nil
 }
 
 // Name implements Embedder and ChatModel.
@@ -167,11 +184,11 @@ func (p *openAIProvider) post(ctx context.Context, path string, body any, out an
 // invokes delta with each content chunk. It returns the assembled answer.
 // Retrying is limited to connection-level failures (before any delta was
 // emitted); once streaming started, errors propagate to the caller.
-func (p *openAIProvider) postStream(ctx context.Context, path string, body map[string]any, delta func(string)) (string, error) {
+func (p *openAIProvider) postStream(ctx context.Context, path string, body map[string]any, onDelta func(string), onReasoning func(string)) (*ChatResult, error) {
 	body["stream"] = true
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	endpoint := normalizeBase(p.cfg.APIBase) + path
 
@@ -180,20 +197,20 @@ func (p *openAIProvider) postStream(ctx context.Context, path string, body map[s
 		if err != nil {
 			release()
 			if !retryable(err) || attempt == maxAttempts {
-				return "", err
+				return nil, err
 			}
 			if sleepErr := sleepCtx(ctx, backoffDelay(attempt)); sleepErr != nil {
-				return "", sleepErr
+				return nil, sleepErr
 			}
 			continue
 		}
-		answer, serr := consumeSSE(httpResp.Body, delta)
+		result, serr := consumeSSE(httpResp.Body, onDelta, onReasoning)
 		httpResp.Body.Close()
 		release()
 		if serr != nil {
-			return "", serr
+			return nil, serr
 		}
-		return answer, nil
+		return result, nil
 	}
 }
 
@@ -258,10 +275,11 @@ func decodeJSON(httpResp *http.Response, out any) error {
 	return json.Unmarshal(respBody, out)
 }
 
-// consumeSSE reads an OpenAI-style SSE stream, invoking delta with each
-// content chunk, and returns the assembled answer.
-func consumeSSE(r io.Reader, delta func(string)) (string, error) {
-	var sb strings.Builder
+// consumeSSE reads an OpenAI-style SSE stream, invoking onDelta with each
+// answer chunk and onReasoning with each thinking chunk, and returns the
+// assembled texts. A stream carrying only reasoning counts as content.
+func consumeSSE(r io.Reader, onDelta func(string), onReasoning func(string)) (*ChatResult, error) {
+	var answer, reasoning strings.Builder
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	for sc.Scan() {
@@ -276,7 +294,8 @@ func consumeSSE(r io.Reader, delta func(string)) (string, error) {
 		var chunk struct {
 			Choices []struct {
 				Delta struct {
-					Content string `json:"content"`
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
 				} `json:"delta"`
 			} `json:"choices"`
 		}
@@ -286,20 +305,27 @@ func consumeSSE(r io.Reader, delta func(string)) (string, error) {
 		if len(chunk.Choices) == 0 {
 			continue
 		}
-		if c := chunk.Choices[0].Delta.Content; c != "" {
-			sb.WriteString(c)
-			if delta != nil {
-				delta(c)
+		d := chunk.Choices[0].Delta
+		if d.ReasoningContent != "" {
+			reasoning.WriteString(d.ReasoningContent)
+			if onReasoning != nil {
+				onReasoning(d.ReasoningContent)
+			}
+		}
+		if d.Content != "" {
+			answer.WriteString(d.Content)
+			if onDelta != nil {
+				onDelta(d.Content)
 			}
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return "", &retryableError{err: fmt.Errorf("read stream: %w", err)}
+		return nil, &retryableError{err: fmt.Errorf("read stream: %w", err)}
 	}
-	if sb.Len() == 0 {
-		return "", errors.New("stream ended without any content")
+	if answer.Len() == 0 && reasoning.Len() == 0 {
+		return nil, errors.New("stream ended without any content")
 	}
-	return sb.String(), nil
+	return &ChatResult{Content: answer.String(), Reasoning: reasoning.String()}, nil
 }
 
 func isRetryableStatus(status int) bool {

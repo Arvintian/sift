@@ -3,11 +3,10 @@
 export interface AIModelConfig {
   api_key?: string
   api_base?: string
-  api_header?: string
-  api_version?: string
-  org_id?: string
   temperature?: number
   max_tokens?: number
+  enable_thinking?: boolean
+  rewrite_thinking?: boolean
   top_p?: number
   frequency_penalty?: number
   presence_penalty?: number
@@ -131,6 +130,8 @@ export interface ReindexResult {
 export interface ChatMessage {
   role: 'user' | 'assistant' | 'system'
   content: string
+  // Thinking text echoed back on assistant turns; forwarded to the LLM.
+  reasoning_content?: string
 }
 
 export interface SearchResult {
@@ -158,6 +159,8 @@ export interface QAResponse {
   // The query actually used for retrieval; differs from the question
   // when multi-turn query rewriting kicked in.
   search_query?: string
+  // The model's thinking text, when it emits one.
+  reasoning?: string
 }
 
 export interface CheckResult {
