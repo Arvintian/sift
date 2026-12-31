@@ -145,10 +145,11 @@ async function send() {
 // expanded while the model is still thinking (no answer chunks yet),
 // collapsed once the answer starts streaming.
 function thinkingExpanded(m: UiMessage): boolean {
-  return m.thinkingOpen ?? (m.streaming && !m.content)
+  return m.thinkingOpen ?? !!(m.streaming && !m.content)
 }
 
 function toggleThinking(m: UiMessage) {
+  if (!m.reasoning) return // header-only "thinking" state: nothing to expand
   m.thinkingOpen = !thinkingExpanded(m)
 }
 
@@ -191,28 +192,31 @@ onMounted(loadDatasets)
           class="msg"
           :class="m.role"
         >
+          <!-- One consistent thinking panel from the moment the request is
+               sent until the answer arrives: "thinking" shows in the panel
+               header (loading icon), then the reasoning streams inside it. -->
           <div
-            v-if="m.role === 'assistant' && m.reasoning"
+            v-if="m.role === 'assistant' && (m.reasoning || (m.streaming && !m.content))"
             class="thinking"
           >
             <div class="thinking-header" @click="toggleThinking(m)">
               <el-icon v-if="m.streaming && !m.content" class="is-loading"><Loading /></el-icon>
               <el-icon v-else><MagicStick /></el-icon>
               <span>{{ thinkingTitle(m) }}</span>
-              <span v-if="!thinkingExpanded(m)" class="thinking-count">{{ m.reasoning.length }} 字</span>
-              <el-icon class="thinking-arrow" :class="{ expanded: thinkingExpanded(m) }">
+              <span v-if="m.reasoning && !thinkingExpanded(m)" class="thinking-count">{{ m.reasoning.length }} 字</span>
+              <el-icon v-if="m.reasoning" class="thinking-arrow" :class="{ expanded: thinkingExpanded(m) }">
                 <ArrowDown />
               </el-icon>
             </div>
-            <div v-show="thinkingExpanded(m)" class="thinking-content">
+            <div v-if="m.reasoning" v-show="thinkingExpanded(m)" class="thinking-content">
               <span>{{ m.reasoning }}</span>
               <span v-if="m.streaming && !m.content" class="cursor">▍</span>
             </div>
           </div>
-          <!-- While only thinking has arrived, the panel above already
-               shows progress; an empty bubble would be redundant. -->
+          <!-- While no answer has arrived, the panel above already shows
+               progress; an empty bubble would be redundant. -->
           <div
-            v-if="!(m.role === 'assistant' && !m.content && m.reasoning)"
+            v-if="!(m.role === 'assistant' && !m.content)"
             class="bubble" :class="{ error: m.error }"
           >
             <!-- Render markdown only once streaming finished; mid-stream
@@ -223,7 +227,6 @@ onMounted(loadDatasets)
               v-html="renderMarkdown(m.content)"
             />
             <span v-else style="white-space: pre-wrap">{{ m.content }}</span>
-            <span v-if="m.streaming && !m.content" class="text-muted">思考中…</span>
             <span v-if="m.streaming" class="cursor">▍</span>
           </div>
           <div v-if="m.searchQuery || m.context?.length" class="refs">
